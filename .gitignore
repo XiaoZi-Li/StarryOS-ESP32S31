@@ -1,0 +1,13 @@
+# Upstream checkout created by tools/apply_port.sh
+/StarryOS/
+
+# Build outputs
+/out/
+/target/
+*.log
+*.elf
+*.map
+
+# Local copies of vendor images / userland binaries (never redistributed)
+/backups/
+*.bin.manifest

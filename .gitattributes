@@ -1,0 +1,12 @@
+# Keep the git patch byte-exact: it contains binary diffs and must apply
+# with `git apply --binary` on any platform.
+*.patch -text
+*.bin -text
+*.manifest -text
+*.ext2 -text
+
+# Scripts are run on Linux / WSL.
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf

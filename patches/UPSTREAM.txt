@@ -1,0 +1,10 @@
+upstream: https://github.com/Starry-OS/StarryOS.git
+commit: 2e075accf4fb0aefdd1d252ebd9ccf29727d9923
+patch: esp32s31-port.patch
+apply: git apply --binary patches/esp32s31-port.patch
+
+The patch is a full snapshot of the port against the commit above:
+it adds the board platform package (patches/axplat-esp32s31), a QEMU
+riscv32 platform package used during bring-up (patches/axplat-riscv32-qemu-virt),
+the locally patched crates referenced from [patch.crates-io] in Cargo.toml,
+and the kernel changes. See REPRODUCE.md for the full build flow.
