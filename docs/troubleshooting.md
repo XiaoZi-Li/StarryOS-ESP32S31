@@ -100,7 +100,7 @@ manifest 与 payload 不匹配。用脚本刷写（会按 payload 重新生成 m
 - BusyBox 与 libc 必须来自同一份原厂镜像（`extract_userland.sh`）；
 - `ld-musl-riscv32-sf.so.1` 软链必须指向 `libc.so`。
 
-### `/hello` 正常但 shell 命令“卡住”
+### shell 能启动，但执行外部命令“卡住”
 
 确认内核是最终版本（console 走 OpenSBI DBCN、Sv32 页表深拷贝）。
 这些修复都在 `patches/esp32s31-port.patch` 里；如果你只应用了部分补丁，

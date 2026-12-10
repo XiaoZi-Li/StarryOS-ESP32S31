@@ -21,8 +21,6 @@ Welcome to Starry OS on ESP32-S31 (riscv32, single hart)!
 在 shell 里可以跑板上自带的 BusyBox applet：
 
 ```
-/ # /hello
-HELLO-FROM-S31-USERSPACE
 / # uname -a
 Linux starry 10.0.0 10.0.0 riscv32 GNU/Linux
 / # ps
@@ -37,8 +35,15 @@ PID   USER     COMMAND
 
 1. **刷一次原厂 Linux 基础固件**（提供 ESP loader、OpenSBI、分区表）：
    从 [annoyedmilk/esp32-s31-linux releases](https://github.com/annoyedmilk/esp32-s31-linux/releases)
-   下载 `esp32s31-flash.zip`，按其说明或
-   [阶段一脚本](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/stage1-linux/scripts) 刷入。
+   下载 `esp32s31-flash.zip`，解压后：
+
+   ```powershell
+   # 先备份整片 16 MB（回退用）
+   python -m esptool --chip esp32s31 -p COM10 -b 921600 read-flash 0x0 0x1000000 s31_vendor_backup.bin
+   # 刷入原厂 Linux
+   python -m esptool --chip esp32s31 -p COM10 -b 921600 write-flash 0x0 flash.bin
+   ```
+
 2. **刷 StarryOS payload**：下载本仓库 Releases 里的
    `StarryOS_esp32s31_payload.bin` 与 `.manifest`，然后：
 

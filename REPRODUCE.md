@@ -65,15 +65,28 @@ cargo install cargo-binutils
 **名为 `riscv32-linux-musl-gcc`** 的编译器（只用来编译 lwext4 的 C 源码）。
 没有它，构建会在 `assertion failed: status.success()` 处失败。
 
-用 [musl-cross-make](https://github.com/richfelker/musl-cross-make) 构建：
+用 [musl-cross-make](https://github.com/richfelker/musl-cross-make) 构建。
+**必须固定 GCC 11.2.0 + binutils 2.37**：musl-cross-make 默认的 GCC 9.4
+在 riscv32 上构建 `libgcc_s` 会失败（`R_RISCV_RVC_JUMP ... recompile with -fPIC`），
+binutils 2.44 同样不行；下面的组合已实测通过。
 
 ```bash
 git clone https://github.com/richfelker/musl-cross-make.git
 cd musl-cross-make
+
+# musl-cross-make 没有 binutils 2.37 的哈希文件，先补一个
+curl -fL -o /tmp/binutils-2.37.tar.xz \
+  https://ftp.gnu.org/gnu/binutils/binutils-2.37.tar.xz
+echo "$(sha1sum /tmp/binutils-2.37.tar.xz | cut -d' ' -f1)  binutils-2.37.tar.xz" \
+  > hashes/binutils-2.37.tar.xz.sha1
+
 cat > config.mak <<'EOF'
 TARGET = riscv32-linux-musl
 OUTPUT = $(HOME)/riscv32-linux-musl-cross
+GCC_VER = 11.2.0
+BINUTILS_VER = 2.37
 EOF
+
 make -j"$(nproc)"
 make install
 ```
@@ -81,12 +94,13 @@ make install
 完成后确认：
 
 ```bash
-~/riscv32-linux-musl-cross/bin/riscv32-linux-musl-gcc -dumpversion
+~/riscv32-linux-musl-cross/bin/riscv32-linux-musl-gcc -dumpversion   # 11.2.0
+~/riscv32-linux-musl-cross/bin/riscv32-linux-musl-ld --version       # GNU ld 2.37
 ```
 
-> 本仓库验证过的工具链是 gcc 11.2.1 的 musl-cross-make 产物。其他 riscv32
-> Linux/musl gcc（前缀必须是 `riscv32-linux-musl-`）理论上也可以，通过
-> `RISCV32_MUSL_CROSS=/path/to/prefix` 指定。
+> 编译 lwext4 只要求 PATH 里有一个名为 `riscv32-linux-musl-gcc` 的
+> riscv32 交叉 gcc；如果你已有其他版本，通过
+> `RISCV32_MUSL_CROSS=/path/to/prefix` 指定，跳过这一步即可。
 
 ## 4. 取上游 StarryOS 并打补丁
 
@@ -133,6 +147,8 @@ make ARCH=riscv32 \
 - 内核会链接到 PSRAM `0x50000000`，可用内存 14848 KiB。
 - 产物文件名跟随 checkout 目录名：目录叫 `StarryOS` 就是
   `StarryOS_esp32s31.bin`。
+- 首次构建需要联网：make 会自动 `cargo install cargo-axplat axconfig-gen
+  cargo-binutils`，并下载 crates.io 依赖。
 
 ## 6. 提取用户态（BusyBox + musl libc）
 
@@ -220,7 +236,7 @@ Welcome to Starry OS on ESP32-S31 (riscv32, single hart)!
 然后在 shell 里执行命令（脚本可以自动发命令并抓回显）：
 
 ```powershell
-.\tools\serial_probe.ps1 -Reset -CommandLine "/hello; uname -a; ls /; ps; free"
+.\tools\serial_probe.ps1 -Reset -CommandLine "uname -a; ls /; ps; free"
 ```
 
 预期结果：
