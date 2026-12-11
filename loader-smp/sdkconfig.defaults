@@ -1,0 +1,18 @@
+CONFIG_IDF_TARGET="esp32s31"
+CONFIG_FREERTOS_UNICORE=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-esp32s31.csv"
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SPIRAM_USE_MEMMAP=y
+# CONFIG_SPIRAM_MEMTEST is not set
+# The memory protection locks a PMP entry that denies the PSRAM execute for
+# hart 0, and locked PMP entries apply to M-mode on this CPU: OpenSBI could
+# not be fetched from PSRAM.  The kernel sets its own protection up later.
+# CONFIG_ESP_SYSTEM_MEMPROT is not set
+# The loader runs once: size matters, the PHY calibration does not.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
