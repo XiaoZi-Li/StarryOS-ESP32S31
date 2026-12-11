@@ -6,6 +6,11 @@
 本仓库只保留“能复现成功”的最小必要内容，不记录开发过程；过程记录与逐日实验见
 [StarryOS-ESP32S31-port](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port)。
 
+> 验证状态（2026-12-11）：按 [REPRODUCE.md](REPRODUCE.md) 从 GitHub 全新 clone
+> 上游 → 打补丁 → 从零编译 → 提取用户态 → 生成 payload → 刷入真机，
+> 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `free` / `cat /proc/meminfo` / `echo`
+> 均正常，RGB 心跳持续，无 panic。
+
 ## 你会得到什么
 
 上电后串口（115200 8N1）出现：
@@ -44,12 +49,14 @@ PID   USER     COMMAND
    python -m esptool --chip esp32s31 -p COM10 -b 921600 write-flash 0x0 flash.bin
    ```
 
-2. **刷 StarryOS payload**：下载本仓库 Releases 里的
-   `StarryOS_esp32s31_payload.bin` 与 `.manifest`，然后：
+2. **刷 StarryOS payload**：仓库 `prebuilt/` 里有一份在真机上验证过的包：
 
    ```powershell
-   .\tools\flash_starry.ps1 -Port COM10
+   .\tools\flash_starry.ps1 -Action flash -Port COM10 `
+     -Payload .\prebuilt\StarryOS_esp32s31_payload.bin
    ```
+
+   `flash_starry.ps1` 会按 payload 重新生成 manifest，一并写到 `0x60FFF4`。
 
 3. 打开串口（115200 8N1），看到 `/ #` 即成功。
 
@@ -74,7 +81,12 @@ git -C StarryOS apply /path/to/patches/esp32s31-port.patch
 ```
 patches/
   esp32s31-port.patch   对 StarryOS 2e075ac 的完整移植补丁（含本地 crate）
+prebuilt/
+  StarryOS_esp32s31_payload.bin          真机验证过的部署包（4 MiB）
+  StarryOS_esp32s31_payload.bin.manifest 12 字节 SIZE/CRC32 清单
 tools/
+  apply_port.sh         克隆上游并应用补丁
+  check_env.sh          检查构建依赖
   build_kernel.sh       编译内核（riscv32imac-unknown-none-elf）
   extract_userland.sh   从原厂整片镜像提取 busybox / libc.so
   make_rootfs.sh        生成 2 MiB ext2 根文件系统
