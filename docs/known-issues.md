@@ -25,10 +25,11 @@
 **规避方式**：不要在 shell 里 `cd` 到挂载点（`/tmp` 等）后再用重定向创建文件；
 cwd 保持在 `/` 时一切正常。需要写临时文件时用绝对路径，并先确认当前目录是 `/`。
 
-## 2. `free` 偶发打不开 `/proc/meminfo`
+## 2. `free` / `/proc/meminfo` 的数值是占位值
 
-偶发 `can't open '/proc/meminfo'`，重试通常成功；`cat /proc/meminfo` 稳定。
-属于 pseudofs 的并发/缓存小问题，不影响系统。
+`cat /proc/meminfo` 与 `free` 都能正常执行，但返回的是 pseudofs 的模板数据
+（例如 `MemTotal` 32 GB、`free` 的 total 为 0），不是板子的真实内存。
+偶发 `can't open '/proc/meminfo'`，重试通常成功；不影响系统。
 
 ## 3. `df` 在 `/proc` 上报 Bad address
 

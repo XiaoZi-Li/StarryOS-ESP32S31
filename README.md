@@ -8,8 +8,9 @@
 
 > 验证状态（2026-12-11）：按 [REPRODUCE.md](REPRODUCE.md) 从 GitHub 全新 clone
 > 上游 → 打补丁 → 从零编译 → 提取用户态 → 生成 payload → 刷入真机，
-> 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `free` / `cat /proc/meminfo` / `echo`
-> 均正常，RGB 心跳持续，无 panic。
+> 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `cat /proc/meminfo` / `free` / `echo`
+> 均可正常执行，RGB 心跳持续，无 panic（`free` 的内存数值目前是占位值，
+> 见 [known-issues](docs/known-issues.md)）。
 
 ## 你会得到什么
 

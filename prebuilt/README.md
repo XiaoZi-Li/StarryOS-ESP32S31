@@ -19,7 +19,8 @@
 验证结果（2026-12-11，ESP32-S31-Function-CoreBoard-1）：
 
 - 上电约 3 秒进入 `/ #`
-- `uname -a`、`ls /`、`cat /proc/meminfo`、`ps`、`free`、`echo` 均正常返回
+- `uname -a`、`ls /`、`cat /proc/meminfo`、`ps`、`free`、`echo` 均可正常执行
+  （`free` / `meminfo` 的数值是占位值，见 `docs/known-issues.md`）
 - RGB 心跳持续输出，无 panic
 
 刷写：
