@@ -11,6 +11,8 @@
 > 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `cat /proc/meminfo` / `free` / `echo`
 > 均可正常执行，RGB 心跳持续，无 panic（`free` 的内存数值目前是占位值，
 > 见 [known-issues](docs/known-issues.md)）。
+> 该验证对应的固定版本是标签
+> [`v0.1.0-bringup`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/tree/v0.1.0-bringup)。
 
 ## 你会得到什么
 
