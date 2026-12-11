@@ -48112,10 +48112,10 @@ index 0000000..44b9c79
 +}
 diff --git a/patches/axruntime/src/lib.rs b/patches/axruntime/src/lib.rs
 new file mode 100644
-index 0000000..dd1e9bc
+index 0000000..adcb461
 --- /dev/null
 +++ b/patches/axruntime/src/lib.rs
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,402 @@
 +// Copyright 2025 The Axvisor Team
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -48463,13 +48463,16 @@ index 0000000..dd1e9bc
 +
 +    for r in memory_regions() {
 +        if r.flags.contains(MemRegionFlags::FREE) && r.paddr != max_region_paddr {
-+            if let Err(e) = axalloc::global_add_memory(phys_to_virt(r.paddr).as_usize(), r.size) {
-+                warn!(
-+                    "skip extra heap region [{:#x}, {:#x}): {e:?}",
-+                    r.paddr,
-+                    r.paddr + r.size
-+                );
-+            }
++            // Only the largest free region is used. On the ESP32-S31 the gap
++            // between the kernel BSS and the embedded rootfs is small; adding
++            // it to the slab byte allocator was observed to hand out live
++            // heap blocks again (a mounted filesystem got freed and reused
++            // while still referenced). The largest region is plenty.
++            warn!(
++                "skip extra heap region [{:#x}, {:#x})",
++                r.paddr,
++                r.paddr + r.size
++            );
 +        }
 +    }
 +}

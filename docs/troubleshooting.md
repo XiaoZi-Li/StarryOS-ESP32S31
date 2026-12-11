@@ -108,11 +108,6 @@ manifest 与 payload 不匹配。用脚本刷写（会按 payload 重新生成 m
 
 ## 运行
 
-### `cd /tmp` 后重定向创建文件 → panic
-
-已知问题，见 [known-issues.md](known-issues.md) 第 1 节。避免在挂载点目录里
-使用重定向。
-
 ### `free` 报 `can't open '/proc/meminfo'`
 
 偶发，重试即可；`cat /proc/meminfo` 正常。

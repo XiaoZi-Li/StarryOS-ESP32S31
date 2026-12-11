@@ -21,6 +21,8 @@
 - 上电约 3 秒进入 `/ #`
 - `uname -a`、`ls /`、`cat /proc/meminfo`、`ps`、`free`、`echo` 均可正常执行
   （`free` / `meminfo` 的数值是占位值，见 `docs/known-issues.md`）
+- `cd /tmp` 后用重定向创建文件、读回内容、再执行外部命令均正常
+- `cd` 进 `/dev` 等其它挂载点同样正常
 - RGB 心跳持续输出，无 panic
 
 刷写：

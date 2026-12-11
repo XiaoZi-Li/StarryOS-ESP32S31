@@ -9,10 +9,11 @@
 > 验证状态（2026-12-11）：按 [REPRODUCE.md](REPRODUCE.md) 从 GitHub 全新 clone
 > 上游 → 打补丁 → 从零编译 → 提取用户态 → 生成 payload → 刷入真机，
 > 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `cat /proc/meminfo` / `free` / `echo`
-> 均可正常执行，RGB 心跳持续，无 panic（`free` 的内存数值目前是占位值，
+> 均可正常执行；`cd /tmp` 后用重定向创建文件、读回内容、再执行外部命令也正常，
+> RGB 心跳持续，无 panic（`free` 的内存数值目前是占位值，
 > 见 [known-issues](docs/known-issues.md)）。
 > 该验证对应的固定版本是标签
-> [`v0.1.0-bringup`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/tree/v0.1.0-bringup)。
+> [`v0.1.1-bringup`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/tree/v0.1.1-bringup)。
 
 ## 你会得到什么
 
@@ -114,7 +115,7 @@ docs/
 ## 已知限制
 
 - 没有网络驱动/协议栈，目前是**串口控制台**，不是 SSH；
-- `cd` 进入挂载点（如 `/tmp`）后再用重定向创建文件会触发内核 panic，修复中；
+- `free` / `/proc/meminfo` 的数值是占位值，不是真实内存；
 - 完整清单见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 许可与来源
