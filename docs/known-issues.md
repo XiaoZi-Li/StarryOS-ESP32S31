@@ -106,10 +106,25 @@ RGMII 引脚与 100 M 链路、DMA 描述符环（内部 SRAM 一致性池）都
 ```
 
 **仍未解决**：描述符始终不被释放（`TDES0=0xb0000000` 保持 OWN+FS+LS），
-即 MAC 起帧后下溢、DMA 不写回状态。已排除 TTC 阈值（64 与 128 都一样）
-与描述符格式。下一步建议：把 TX 改成 store-and-forward（若 TX FIFO ≥ 1524
-字节）、或者用 `GMAC_MMC` 的 TX 计数与 FIFO 水位确认 DMA 到底喂进多少字节，
-再与厂商 stmmac 的 `dma_alloc_tx_desc`/`tx_desc_enhance` 逐字段对照。
+MAC 起帧后不结束，DMA 也不写回状态。已用 MMC 计数进一步定位：
+
+```
+tx timeout: tdes0=0xb0000000 dma_status=0x04260404 cur_tx=0x2f046300
+            mac_debug=0x01120000 mmc_tx_frames=0 mmc_tx_underflow=0 tx_fifo_level=38
+```
+
+- `MMC_TX_FRAMECOUNT_GB = 0`、`MMC_TX_UNDERFLOW = 0`：MAC **一帧都没发出去，
+  也不是下溢**，所以问题不在“DMA 喂得不够快”；
+- `GMAC_DEBUG = 0x01120000`：TFCSTS=2（读 TX FIFO / 等 SOP）、TX FIFO 非空、
+  MAC 发送侧在跑；
+- 已排除：TTC 阈值（64/128 相同）、TX store-and-forward（`DMA_OP.TSF`，
+  TX FIFO 约 3.3 KiB，够一整帧）、复位后 TX FIFO flush（`FTF`，flush 前后
+  水位都是 0，说明 FIFO 里本来就没有旧数据）。
+
+下一步建议：① 对照厂商 stmmac `stmmac_hw_setup`/`stmmac_xmit` 里我们**没有**
+碰的位（尤其 `GMAC_CONTROL.TC/TE` 之外的 TSO/TSE、`DMA_CONTROL.OSF`、
+以及 `DMA_STATUS` 里 TX FIFO 的写指针状态）；② 用 jtag/`GMAC_DEBUG` 的
+`TXFIFO write controller active` 位判断是 DMA 没写完 SOP 还是 MAC 没读到。
 
 驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
 启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
