@@ -179,6 +179,42 @@ big frame 1500:     cur_tx: 2f046300 ×5（25 ms 不动） mmc_frames=0
 `devmem` 读 `0x20350000..+0x2000` 与 `0x20359000..+0x60` 逐位对照；或者按
 `br2-external/configs/coreboard1_defconfig` 直接构建 coreboard 整包。
 
+### 2026-12-12 深夜：继续排查，并修正一个错误前提
+
+这一轮按厂商设备树又做了几处**确实该改的修正**，同时把问题范围重新界定了：
+
+1. **收包其实也从未成功**。以前记的“只能收不能发”不成立：链路起来后
+   `MMC_RX_FRAMECOUNT_GB` 一直是 0、接收描述符的 OWN 位从不释放。所以不是
+   单向故障，而是 **MAC 的帧引擎两个方向都没起来**（寄存器读写、DMA 取描述符
+   都是好的）。
+2. **DMA 软复位会把整个 GMAC（含 MAC）清掉**：`mac_init` 后读回
+   `ctrl=0x00610000, ff=0x80000001`，`dma_init` 后变成 `ctrl=0x00000003,
+   ff=0`。初始化顺序已改成「先 DMA 复位，再配 MAC」（`dma_init()` →
+   `mac_init()` → `apply_link()`），MAC 配置现在能留住。
+3. **`DMA_CONTROL` 的 store-and-forward 位是 bit21**（stmmac 的
+   `DMA_CONTROL_TSF`），之前误写成 bit25（那是 TSO 使能）。已修正，并把
+   阈值/`sf21`/`sf24`/`sf25`/`OSF` 六种模式在板上扫了一遍——全部 `mmc_frames=0`。
+4. **RGMII 输入应该走矩阵取自 pin**：厂商 `esp32s31-pinctrl.h` 里
+   `ESP32S31_IOMUX_IN(pin, func, sig)` / `MATRIX_IN` 的编码是 `(pin<<16) |
+   (func<<11) | (1<<9) | sig`，写进信号的 `GPIO_FUNC_IN_SEL` 值是
+   `0x200 | pin`；我们原来写 `0x80`（IO MUX 直连）。已改成 `0x200 | pin`。
+5. **焊盘时钟是活的**：采样 `GPIO_IN`（`GPIO_BASE+0x64`）2 万次，
+   TXC(GPIO13) 19991 次跳变、RXC(GPIO14) 17335 次跳变，`CNNT_TX_CTRL=0x08`、
+   `RX_CTRL=0x0d`、`CNNT_EMAC_REF_CTRL=0x00001304`（MPLL/20 = 25 MHz，门开）。
+   所以 CNNT 侧的时钟生成没问题。
+6. **时钟门控位扫描无结果**：把 `HP_SYS_EMAC_CTRL0` 与 `CNNT_EMAC_CTRL` 里
+   未置位的 bit 0..11 逐个打开再试发送，没有任何一位让 `tx/rx` 计数动起来
+   （`hp=0x1`、`cnnt=0x0` 已经是全部）。
+7. `GMAC_DEBUG`/`DMA_STATUS` 在 80 ms 内 8 次采样完全不变：发送状态机冻结
+   （不是慢）；`DMA_STATUS` 的 TS 字段是 “Waiting for Tx FIFO”，与 MAC 的
+   TFCSTS=2（等 SOP）互为死锁。
+
+结论：CNNT 时钟、焊盘、描述符、DMA、MAC 控制寄存器都已核对到与厂商一致，
+SOC 侧的差异只剩「MAC 内部 tx_clk/rx_clk 是否真的接上」这一层，而这层只能靠
+厂商驱动的实测寄存器来判定。所以下一步仍是**换 coreboard 设备树让厂商 stmmac
+在板上 probe**，`devmem` 读回 `0x20350000..+0x2000`、`0x20359000..+0x60`、
+`0x205870c8` 与我们逐位比对。
+
 驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
 启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
 
