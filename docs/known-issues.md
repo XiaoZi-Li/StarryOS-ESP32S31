@@ -62,6 +62,23 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
 遗留：用户态每进一个新代码页都要走一次取指页错误 + 整页 I-cache 同步，命令
 能跑但偏慢；TLB shootdown 还没在真机上压过。
 
+**2026-12-12 新发现（未解决）**：双核下跑一会儿（约 2.5 秒）之后，`axtask`
+里靠 sleep 等待的任务不再被唤醒——LED 心跳停在 1，`s31-eth` 任务的首条日志
+不出现，shell 仍能响应串口输入。打点确认**定时器 tick 还在来**（每 100 tick
+打一个点，持续不断），所以问题在 SMP 的唤醒/调度一侧，而不是硬件定时器。
+
+- 芯片只有**一个** `mtimecmp`（`0x10004000`），但 OpenSBI 按 hart 各存一份
+  定时器事件链表，并且每个 hart 都会去写这个比较器；先空下来的那颗 hart 调
+  `timer_event_stop()` 会把比较器写成全 1，连另一颗 hart 的 tick 一起停掉。
+  平台已改成“只有 boot hart（hart index 0）写比较器”，tick 因此不再中断，
+  但唤醒仍会失效。
+- 临时把 `max-cpu-num` 改回 1（单核内核 + 同一个 2-hart OpenSBI）时一切正常，
+  可作为对照；单核镜像下以太网自检、shell、心跳都稳定。
+
+下一步：怀疑 CPU 1 的 S-mode 定时器由 OpenSBI 用 CLIC 5 注入，而唤醒时要用
+IPI（HP_SYS source 65 → CLIC 16），需要分别确认 CPU 1 是否真的收到 tick 与
+IPI，以及 `axtask` 的定时器队列是否按 CPU 分开。
+
 刷写：`loader-smp` 的 app 写 `0x50000`，OpenSBI 写 `0x10000`（`opensbi` 分区）。
 厂商 `factory` 应用已备份在 `E:\ESP\personal_demo\s31\backup\vendor_factory_app_0x50000.bin`，
 整片备份为 `s31_full_flash_20261209.bin` / `s31_linux_rc3_full_20261210.bin`。
@@ -70,30 +87,32 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
 
 ext2 ramdisk 支持读写，但没有 overlay；重启后所有修改丢失。
 
-## 6. 以太网只能收、不能发（阶段三已挂起）
+## 6. 以太网：发送时钟已接通，帧仍发不出去
 
 阶段三接入了 GMAC 3.70a（DWMAC1000）+ YT8531：MDIO、PHY 识别、
 RGMII 引脚与 100 M 链路、DMA 描述符环（内部 SRAM 一致性池）都已打通，
 `DMA_CUR_RX_BUF_ADDR` 指向接收缓冲、环上 OWN 位正常。
 
-但 **MAC 的发送引擎不启动**：描述符被 DMA 取走、TX FIFO 里也有数据
-（`GMAC_DEBUG.TXFSTS=1`），MAC 却停在 “等 IFG/上一帧状态”
-（`TFCSTS=1`），MMC 发送计数不增长。已排除：
+**2026-12-12 找到并修掉的关键一处**：MAC 的发送时钟在 GPIO 矩阵里的输入
+信号索引写成了 183（那是 `GMAC_PHY_RXER_PAD_IN_IDX`），真正的是
+**185 = `GMAC_TX_CLK_PAD_IN_IDX`**（见 `soc/esp32s31/gpio_sig_map.h`）。
+所以 TXC 焊盘在翻转、但 MAC 内部 tx_clk 从来没接上，发送状态机一直停在
+“等 IFG/上一帧状态”。改成 185 后状态立刻前进：
 
-- 描述符格式（增强/ATDS、环模式 END_RING、物理地址 vs 虚拟地址）；
-- 阈值模式与 store-and-forward、1000/100/10 M 三种 MAC 速率；
-- `CNNT_EMAC_TX_CTRL`/`RX_CTRL` 的 16 种时钟 mux 组合、REF 时钟的
-  MPLL/CPLL/APLL 三个源；
-- `CNNT_GMAC_CTRL0` bit6..8 的全部组合、IO MUX/GPIO 矩阵/CNNT pad
-  选择（已与厂商 pinctrl 驱动逐项核对一致）。
+```
+改前：mac_debug=0x00000000  TFCSTS=1（等 IFG），TDES0 一直 OWN
+改后：mac_debug=0x01120000  TFCSTS=2（读 TX FIFO / 等 SOP）、FIFO 非空、
+      DMA_CUR_TX_BUF_ADDR 指到发送缓冲、DMA_STATUS 的 TU（发送下溢）置位
+```
 
-引脚上 TXC/RXC 都在翻转，flush TX FIFO 能清空，说明 FIFO 时钟域活着，
-缺的是 MAC 内部 tx_clk/IFG 通路。后续若要继续，建议先在厂商 Linux 上
-用 `ethtool -d eth0` 导出寄存器做逐位对照（现有厂商镜像 EMAC 未启用，
-需要 coreboard 内核 + 模块版 rootfs 的组合镜像）。
+**仍未解决**：描述符始终不被释放（`TDES0=0xb0000000` 保持 OWN+FS+LS），
+即 MAC 起帧后下溢、DMA 不写回状态。已排除 TTC 阈值（64 与 128 都一样）
+与描述符格式。下一步建议：把 TX 改成 store-and-forward（若 TX FIFO ≥ 1524
+字节）、或者用 `GMAC_MMC` 的 TX 计数与 FIFO 水位确认 DMA 到底喂进多少字节，
+再与厂商 stmmac 的 `dma_alloc_tx_desc`/`tx_desc_enhance` 逐字段对照。
 
-驱动代码保留在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
-当前每次启动会打印一次失败摘要，不影响其它功能。
+驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
+启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
 
 ## 已修复
 
