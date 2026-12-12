@@ -5,13 +5,15 @@
 # it is linked into the deployment payload at ROOTFS_PADDR = 0x50200000,
 # and rootfs-size in patches/axplat-esp32s31/axconfig.toml is fixed.
 #
-# Usage: tools/make_rootfs.sh [userland-dir] [output-image]
+# Usage: tools/make_rootfs.sh [userland-dir] [output-image] [extra-root]
+# extra-root can supply board services, tests and their configuration.
 #   userland-dir defaults to <repo>/out/userland (see extract_userland.sh)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 USERLAND="${1:-$REPO_ROOT/out/userland}"
 OUT="${2:-$REPO_ROOT/out/rootfs.ext2}"
+EXTRA_ROOT="${3:-}"
 SIZE=$((0x1ff000))
 BLOCKS=$((SIZE / 1024))
 ROOT="$(mktemp -d)"
@@ -60,6 +62,10 @@ cat > "$ROOT/root/.profile" <<'EOF'
 export HOME=/root
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 EOF
+
+if [ -n "$EXTRA_ROOT" ]; then
+    cp -a "$EXTRA_ROOT/." "$ROOT/"
+fi
 
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"

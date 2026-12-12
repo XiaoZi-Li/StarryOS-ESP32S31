@@ -23,7 +23,36 @@ write_patch "$board/opensbi-core-smp.patch" -C "$sdk/external/opensbi" \
 write_patch "$board/opensbi-smp.patch" -C "$sdk" diff HEAD -- opensbi/platform/esp32s31/platform.c
 cp "$platform/axconfig.toml" "$dest/axplat-esp32s31/"
 cp "$platform"/src/{boot,power,irq,time}.rs "$dest/axplat-esp32s31/src/"
-cp "$kernel"/kernel/src/{lib,dma,eth}.rs "$board/kernel/src/"
+mkdir -p "$board/kernel/src/syscall/net" "$board/kernel/src/config" "$board/axnet-ng/src/device"
+cp "$kernel/kernel/src/config/riscv32.rs" "$board/kernel/src/config/"
+mkdir -p "$board/axtask/src/future"
+cp "$kernel/patches/axtask/src/future/time.rs" "$board/axtask/src/future/"
+cp "$kernel"/kernel/src/{lib,board,dma,eth,ipi_test,net_s31}.rs "$board/kernel/src/"
+cp "$kernel/kernel/Cargo.toml" "$board/kernel/"
+cp "$kernel/kernel/src/syscall/net/socket.rs" "$board/kernel/src/syscall/net/"
+cp "$kernel/patches/axdriver/Cargo.toml" "$board/axdriver/"
+cp "$kernel"/patches/axdriver/src/{dummy,prelude}.rs "$board/axdriver/src/"
+cp "$kernel"/patches/axnet-ng/src/{lib,consts,tcp,router,listen_table}.rs "$board/axnet-ng/src/"
+cp "$kernel/patches/axnet-ng/src/device/ethernet.rs" "$board/axnet-ng/src/device/"
 cp "$kernel/Cargo.toml" "$board/starryos/"
+mkdir -p "$board/starryos/make"
+cp "$kernel/make/config.mk" "$board/starryos/make/"
 cp "$kernel"/src/{main.rs,init-board.sh} "$board/starryos/src/"
 wc -l "$board"/opensbi{,-core}-smp.patch
+
+# Build the incremental kernel patch from the pinned stage-2 patch, without
+# touching the developer's index or picking up unrelated untracked files.
+patches=$workspace/StarryOS-ESP32S31/patches
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_INDEX_FILE=$tmp/index
+git -C "$kernel" read-tree "$(awk '/^commit:/{print $2}' "$patches/UPSTREAM.txt")"
+git -C "$kernel" apply --cached --binary --whitespace=nowarn "$patches/esp32s31-port.patch"
+git -C "$kernel" add -N kernel/src/{dma,eth,ipi_test,net_s31}.rs
+write_patch "$patches/esp32s31-stage3.patch" -C "$kernel" diff --binary -- \
+    Cargo.toml make/config.mk src/{main.rs,init-board.sh} kernel/Cargo.toml \
+    kernel/src/{lib,board,dma,eth,ipi_test,net_s31,config/riscv32,syscall/net/socket}.rs \
+    patches/axplat-esp32s31/{axconfig.toml,src/{boot,power,irq,time}.rs} \
+    patches/axdriver/{Cargo.toml,src/{dummy,prelude}.rs} \
+    patches/axtask/src/future/time.rs \
+    patches/axnet-ng/src/{lib,consts,tcp,router,listen_table,device/ethernet}.rs

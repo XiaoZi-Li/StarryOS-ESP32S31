@@ -14,10 +14,12 @@
 pseudofs 没有实现 `statfs`，`df` 遍历到 `/proc` 时返回 EFAULT。
 不影响其它命令。
 
-## 3. 有线以太网已通过帧收发自检，交互仍用串口
+## 3. 阶段三网络版使用直连静态地址
 
-阶段三的 `s31-eth` 任务直接轮询 GMAC，发送 DHCP DISCOVER 并检查收到的帧。
-本次直连电脑的测试中没有收到 DHCP 回复。IP 租约、`net-ng` 和 sshd 尚未接入。
+GMAC 通过 `NetDriverOps` 接入 axnet-ng 和 StarryOS 的 socket 系统调用。
+电脑为 `192.168.1.50/24`，板端为 `192.168.1.51/24`。网络根盘启动
+BusyBox httpd（80）与 Dropbear（22，公钥认证）。iperf3 用串口命令
+`iperf3 -4 -s &` 启动。构建参数及密钥生成见 [复现步骤](../REPRODUCE.md#阶段三双核网络版)。
 最小 loader 将 hart 0 交给 StarryOS，Wi-Fi 固件未启动。串口为 115200 8N1。
 
 ## 4. 双核启动与睡眠唤醒已通过真机验证
@@ -61,8 +63,8 @@ pseudofs 没有实现 `statfs`，`df` 遍历到 `/proc` 时返回 EFAULT。
   不能在 warm boot 重跑（被 APM 拦下的访问返回 0，正在取指的 hart 1 会执行到
   全 0 而卡死）。
 
-遗留：用户态每进一个新代码页都要走一次取指页错误 + 整页 I-cache 同步，命令
-能跑但偏慢；TLB shootdown 还没在真机上压过。
+用户态进入新代码页时仍需一次取指页错误和整页 I-cache 同步。
+本轮同步压测覆盖线程迁移、互斥、原子计数和 join，跨核 TLB shootdown 仍缺专项测试。
 
 ### 睡眠任务停在 heartbeat 1 的原因与修复（2026-12-12）
 
@@ -84,7 +86,17 @@ COM10 上复测两核均完成初始化，心跳超过 300，`s31-eth` 持续收
 厂商 `factory` 应用已备份在 `E:\ESP\personal_demo\s31\backup\vendor_factory_app_0x50000.bin`，
 整片备份为 `s31_full_flash_20261209.bin` / `s31_linux_rc3_full_20261210.bin`。
 
-## 5. 根文件系统是只读使用
+### 网络版的并发修复
+
+- 普通 IPI 使用 HP_SYS 槽 0/1 与 CLIC 16，启动时 CPU0 发请求、CPU1 回应，
+  真机双向各 64 次。CLIC 17 继续转发时钟节拍。定时器队列改为共用一把
+  `SpinNoIrq` 锁，逐项取出到期任务，释放锁后再唤醒，允许任务跨核取消定时器。
+- UART0 的源 9 与 CLIC 32 在 CPU0 一起配置，TTY 读取任务迁到 CPU1 后仍可交互。
+- RV32 的 fork 路径中，用户任务入口、clone、进程作用域和文件表构造的嵌套
+  栈帧合计约 69,840 字节，超过旧的 64 KiB。用户任务内核栈增至 128 KiB。
+  常驻内核工作线程改用 64 KiB，给用户进程缺页分配留出 PSRAM。
+
+## 5. 根文件系统的修改仅在本次开机生效
 
 ext2 ramdisk 支持读写，但没有 overlay；重启后所有修改丢失。
 
@@ -104,7 +116,7 @@ CoreBoard-1 上的 GMAC 3.70a 与 YT8531 协商到 **1000 Mbps 全双工**。
 | MAC 使能 | S31 的 `GMAC_CONFIG[1:0]` 选择前导码，RE/TE 在 bit 2/3。修正使能并停用会重置 DMA 的扫描探针后，TX 首次完成，RX 有 CRC 错误。 |
 | 描述符 | TX 的 `SecondAddressChained` 在 TDES0 bit 20，bit 24 控制 CRC 替换。RX 的 RDES1 bit 14 表示链式。回收时保留 RDES3 指向下一项，最后一项指回首项。 |
 | PHY 速率 | 原先读取的是本端能力位，误配为 100 Mbps。读取 YT8531 寄存器 `0x11` 的链路、解析完成、速率与双工字段后，TX 参考时钟切至 125 MHz，回环和外部 RX 通过。 |
-| DMA | 描述符和缓冲区使用片上 SRAM。PBL 16，关闭倍增，共用收发突发长度，32 字节增强描述符，收发阈值均为 64 字节，开启 OSF。轮询模式保持 DMA 中断关闭。 |
+| DMA | 描述符和缓冲区使用片上 SRAM。PBL 16，关闭倍增，共用收发突发长度，32 字节增强描述符，收发阈值均为 64 字节，开启 OSF。网络版使能 RX 完成中断和正常中断汇总。 |
 | 诊断 | `DMA_HW_FEATURE=0x1b056727` 的 MMCSEL（bit 11）为 0。原先读取的 `+0x700`、`+0x718`、`+0x784` 属于 PTP。已移除这些误导性计数和运行中改写门控、描述符的探针。 |
 
 ### ESP-IDF 6.1.1 对照顺序
@@ -121,7 +133,40 @@ CoreBoard-1 上的 GMAC 3.70a 与 YT8531 协商到 **1000 Mbps 全双工**。
 本机 IDF 的公共 HAL 在 `components/esp_hal_emac/emac_hal.c`，描述符定义在
 `components/esp_hal_emac/include/hal/emac_hal.h`。S31 位域见
 `components/soc/esp32s31/register/soc/gmac_reg.h`。内核源码覆盖路径与
-OpenSBI 补丁用法见移植仓库的 `stage2-riscv32/experiment-10-smp-hart0.md` 第十节。
+OpenSBI 补丁用法见移植仓库的 `stage2-riscv32/experiment-10-smp-hart0.md` 第十、十一节。
+
+### 接入 TCP/IP 后的修复
+
+切换 Linux 后曾出现 MAC 内部回环通过、外部收包为零。按同板 Linux
+`motorcomm.c` 配置 YT8531 的 RGMII-ID 时序，清除 `0xA001[8]`，
+将 `0xA003[13:10]` 和 `[3:0]` 均设为 13，保留低速 TX 字段。
+每次初始化都读回校验，避免叠加两级 RX 延迟。
+
+GMAC 使用通用 `dma::alloc_coherent` 从 56 KiB SRAM 池一次分配 37,632 字节。
+PSRAM 的回写、失效、回写并失效接口要求按 64 字节整行传入，启动自检使用
+独占行读回两组数据。GMAC 的真实 DMA 收发走 SRAM。中断矩阵源 98 路由到
+CLIC 36，处理程序确认状态并唤醒网络线程，线程处理收包后再通知套接字，
+10 ms 定时轮询负责重传和超时。TX 同步等待描述符释放。
+
+### 2026-12-12 同板验收
+
+CoreBoard-1，应用镜像 `0x3ff000` 字节，CRC32 `0x92478fe0`。网络根盘含
+每块板独立的 SSH 主机密钥，重新生成镜像时 CRC 会变化。
+
+| TCP 吞吐中位数（Mbps） | 板端接收 | 板端发送 |
+|---|---:|---:|
+| 双核 StarryOS | 58.03 | 45.02 |
+| 同板 Linux 7.3.7（厂商单核配置） | 88.58 | 33.21 |
+
+同一主机直连，iperf3 客户端 3.17.1，板端 3.22，IPv4、单流、8 KiB、
+每方向 3 次各 10 秒，取接收端有效吞吐。StarryOS 接收低 34.5%，发送高 35.6%。
+千兆为 PHY 协商速率。当前 `TCP_INFO` 返回占位数据，板端的拥塞窗口和
+重传统计不可用于比较。
+
+双核 300 轮通过，串行计算 61.982 s、并行 30.988 s，加速 2.00 倍。
+压测期间 10 次 HTTP 请求正文均正确。吞吐测试后又完成 30 轮、板内 HTTP
+回环和串口 sleep 测试。Dropbear 已在修复栈大小前完成密钥登录和远程
+`uname -a`，最终镜像确认进程运行及外部 SSH 协议响应，登录尚待重验。
 
 ## 已修复
 

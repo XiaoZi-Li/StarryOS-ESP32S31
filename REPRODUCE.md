@@ -258,6 +258,63 @@ PID   USER     COMMAND
 
 写回步骤 9 备份的整片镜像，板子恢复成原厂 Linux（SSH 也会回来）。
 
+## 阶段三双核网络版
+
+在 WSL 的板端仓库根目录执行。使用上文工具链和模组版 `flash.bin`，
+另需 `openssh-client` 和 `dropbear-bin`。先按移植仓库
+`stage2-riscv32/experiment-10-smp-hart0.md` 第九、十节准备最小 loader 和
+双 hart OpenSBI。以下步骤使用原模组分区表，内核分区位于 `0x210000`。
+
+```bash
+export S31_DIR="$HOME/starry-esp32s31"
+export RISCV32_MUSL_CROSS="$HOME/riscv32-linux-musl-cross"
+export MUSL_SRC="$HOME/musl-cross-make/musl-1.2.6"
+mkdir -p "$S31_DIR"
+STAGE3=1 bash tools/apply_port.sh "$S31_DIR/StarryOS"
+keys="$S31_DIR/stage3-keys"
+mkdir -m 700 -p "$keys"
+test -f "$keys/ssh_test" || ssh-keygen -q -t ed25519 -N '' -f "$keys/ssh_test"
+test -f "$keys/dropbear_ed25519_host_key" || dropbearkey -t ed25519 -f "$keys/dropbear_ed25519_host_key"
+bash tools/make_network_rootfs.sh /path/to/flash.bin "$keys/ssh_test.pub" "$keys/dropbear_ed25519_host_key"
+ROOTFS="$PWD/out/network.ext2" bash tools/buildpayload.sh
+```
+
+按实际安装位置设置工具链和 musl 源码路径。脚本从 musl 的 `crt/Scrt1.c`
+重建 RV32 软浮点入口，链接厂商 libc。板端仅放入客户端公钥及 Dropbear
+主机密钥，根盘和 payload 含主机私钥，保存在本地 `out/`。启动时将压缩的
+Dropbear 解到 `/tmp`，自动启动 HTTP 和仅允许公钥的 SSH。
+
+在 Windows 运行 `./tools/flash_starry.ps1 -Action flash -Port COM10`。
+电脑网卡配置为 `192.168.1.50/24`，板端默认为 `192.168.1.51/24`，
+可在构建时设置 `S31_IP` 与 `S31_GW`。串口执行 `iperf3 -4 -s &`，
+再从 WSL 运行下列命令。首次连接可用 `dropbearkey -y -f "$keys/dropbear_ed25519_host_key"`
+核对主机指纹。
+
+```bash
+curl --noproxy '*' -i http://192.168.1.51/
+ssh -o IdentitiesOnly=yes -i "$keys/ssh_test" root@192.168.1.51 'uname -a'
+iperf3 -4 -c 192.168.1.51 -P 1 -l 8192 -t 10
+iperf3 -4 -c 192.168.1.51 -P 1 -l 8192 -t 10 -R
+```
+
+在板端运行 `smp_stress 30`，检查 `PASS`、`checksum=89bec11a` 和加速比。
+与同板 Linux 比较时使用相同主机和命令。Linux 基准构建使用原版 Linux
+7.3.7 源码、厂商 BSP `ffb044cd73e9`、`riscv64-linux-gnu-gcc`、bison 和 flex。
+以下路径应位于 WSL 的 Linux 文件系统。基准内核内置 initramfs，开机启动 iperf3。
+
+```bash
+export LINUX_SRC="$S31_DIR/linux-7.3.7"
+export S31_BSP="$S31_DIR/refs/esp32-s31-linux"
+export S31_USERLAND="$S31_DIR/stage3-vendor"
+unsquashfs -o 6356992 -d "$S31_USERLAND" /path/to/flash.bin bin/busybox lib/libc.so \
+    lib/libatomic.so.1.2.0 usr/bin/iperf3 usr/lib/libiperf.so.0.0.0
+bash tools/build_linux_baseline.sh
+cp "$S31_DIR/stage3-linux/build/arch/riscv/boot/Image" out/Linux-baseline.bin
+```
+
+先备份，再在 Windows 用 `./tools/flash_starry.ps1 -Action flash -Payload out/Linux-baseline.bin`
+切换内核，测完用 `./tools/flash_starry.ps1 -Action flash` 恢复双核 StarryOS。
+
 ## 附：常见失败
 
 见 [docs/troubleshooting.md](docs/troubleshooting.md)。已复现验证的环境与已知问题

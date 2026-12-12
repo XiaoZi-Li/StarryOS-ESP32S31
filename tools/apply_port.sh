@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Clone upstream StarryOS at the pinned commit and apply the ESP32-S31 port.
 #
-# Usage: tools/apply_port.sh [destination]
+# Usage: [STAGE3=1] tools/apply_port.sh [destination]
 # Default destination: <repo>/StarryOS (gitignored)
 set -euo pipefail
 
@@ -35,12 +35,22 @@ git checkout --quiet "$COMMIT"
 
 if [ -d "$DEST/patches/axplat-esp32s31" ]; then
     echo "==> port patch already applied"
-    exit 0
+else
+    echo "==> applying patches/esp32s31-port.patch"
+    git apply --binary --check "$PATCH"
+    git apply --binary "$PATCH"
 fi
 
-echo "==> applying patches/esp32s31-port.patch"
-git apply --binary --check "$PATCH"
-git apply --binary "$PATCH"
+if [ "${STAGE3:-0}" = 1 ]; then
+    stage3="$REPO_ROOT/patches/esp32s31-stage3.patch"
+    if git apply --reverse --check "$stage3" 2>/dev/null; then
+        echo "==> stage 3 already applied"
+    else
+        echo "==> applying patches/esp32s31-stage3.patch"
+        git apply --check "$stage3"
+        git apply "$stage3"
+    fi
+fi
 
 echo
 echo "done: $DEST is at $COMMIT with the ESP32-S31 port applied."

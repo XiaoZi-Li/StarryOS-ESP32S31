@@ -1,0 +1,2731 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ec524bc..d33d3ac 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,7 +64,7 @@ qemu = [
+     "axfeat/fs-ng-times",
+     "starry-kernel/dev-log",
+ ]
+-smp = ["axfeat/smp", "axplat-riscv64-visionfive2?/smp"]
++smp = ["axfeat/smp", "axplat-riscv64-visionfive2?/smp", "axplat-esp32s31?/smp"]
+ 
+ vf2 = ["dep:axplat-riscv64-visionfive2", "axfeat/driver-sdmmc"]
+ 
+diff --git a/kernel/Cargo.toml b/kernel/Cargo.toml
+index 4de9bdb..a3d52ea 100644
+--- a/kernel/Cargo.toml
++++ b/kernel/Cargo.toml
+@@ -41,6 +41,8 @@ esp32s31 = [
+     # Embedded ext4 rootfs on a RAM disk.
+     "axfeat/fs-ng-ext4",
+     "axdriver/ramdisk",
++    "axdriver/external-net",
++    "axhal/ipi",
+     # The board has no PCI. Selecting the MMIO bus keeps axdriver from
+     # compiling/probing the PCI ECAM path.
+     "axdriver/bus-mmio",
+diff --git a/kernel/src/board.rs b/kernel/src/board.rs
+index 732c4dd..552167e 100644
+--- a/kernel/src/board.rs
++++ b/kernel/src/board.rs
+@@ -1,4 +1,4 @@
+-//! ESP32-S31 board helpers: WS2812 RGB LED heartbeat.
++//! ESP32-S31 board helpers: IPI self-test and WS2812 RGB LED heartbeat.
+ //!
+ //! The LED is a WS2812 on GPIO60. Its protocol needs 0.3 us / 0.9 us pulses,
+ //! which is too tight for the RMT driver here, so this module bit-bangs GPIO60
+@@ -9,6 +9,10 @@ use core::time::Duration;
+ 
+ use axhal::mem::{pa, phys_to_virt};
+ 
++#[path = "ipi_test.rs"]
++mod ipi_test;
++pub use ipi_test::test_ipi;
++
+ const GPIO_BASE: usize = 0x2058_3000;
+ const IO_MUX_GPIO60: usize = 0x2058_20f0;
+ 
+@@ -125,7 +129,7 @@ pub fn print_banner() {
+   StarryOS on ESP32-S31  (riscv32 / Sv32)\r\n\
+   port bring-up OK: loader -> OpenSBI -> S-mode\r\n\
+   PSRAM 16 MB | UART0 115200 | CLIC timer 320 MHz\r\n\
+-  type: serial console (SSH not enabled yet)\r\n\
++  console: UART0 at 115200 baud\r\n\
+ ====================================================\r\n",
+     );
+ }
+diff --git a/kernel/src/config/riscv32.rs b/kernel/src/config/riscv32.rs
+index 55a4181..5b01c42 100644
+--- a/kernel/src/config/riscv32.rs
++++ b/kernel/src/config/riscv32.rs
+@@ -1,7 +1,9 @@
+ //! Architecture-specific configurations for RISC-V 32-bit (Sv32).
+ 
+-/// The size of the kernel stack.
+-pub const KERNEL_STACK_SIZE: usize = 0x1_0000;
++/// The RV32 release build needs more than 68 KiB on the fork path alone.
++/// The user-task loop, do_clone and the 1024-entry FD table initializer
++/// have overlapping stack frames. Leave room for nested calls and IRQs.
++pub const KERNEL_STACK_SIZE: usize = 0x2_0000;
+ 
+ /// The base address of the user space.
+ pub const USER_SPACE_BASE: usize = 0x1000;
+diff --git a/kernel/src/dma.rs b/kernel/src/dma.rs
+new file mode 100644
+index 0000000..e50db9d
+--- /dev/null
++++ b/kernel/src/dma.rs
+@@ -0,0 +1,215 @@
++//! ESP32-S31 DMA memory and cache maintenance.
++//!
++//! The S31 is a non-coherent platform: no bus master snoops the D-cache, the
++//! hart has no Zicbom extension, and Sv32 page tables have no cacheability
++//! bits. Only PSRAM (`0x5000_0000`) is cached; internal SRAM is not. Every DMA
++//! driver therefore has to use one of the two mechanisms below.
++//!
++//! * [`alloc_coherent`] hands out memory from the internal-SRAM DMA pool at
++//!   `0x2F04_0000`. The stock loader keeps that range free (Linux reserves it
++//!   as its `shared-dma-pool`), the CPU accesses it without the data cache, so
++//!   descriptors and small control blocks need no maintenance at all.
++//! * [`cache_wback`], [`cache_inv`] and [`cache_wback_inv`] drive the cache
++//!   controller's sync engine for buffers in PSRAM. Its registers are global
++//!   and only M-mode may program them, so OpenSBI exposes the three
++//!   operations as vendor SBI extension `0x0900_0612` (functions 1..3).
++//!   [`cache_ops_available`] reports whether the running firmware has it.
++//!
++//! PSRAM buffers used with the cache calls must be [`CACHE_LINE_SIZE`]
++//! aligned, otherwise a sync also touches the neighbour allocation that shares
++//! the last cache line.
++
++use core::sync::atomic::{AtomicU8, Ordering};
++
++use axerrno::{AxError, AxResult};
++use axhal::mem::{pa, phys_to_virt, virt_to_phys};
++use axsync::spin::SpinNoIrq;
++
++/// Cache line of both L1 caches.
++pub const CACHE_LINE_SIZE: usize = 64;
++
++/// Limit cache maintenance to kernel-managed RAM, excluding OpenSBI.
++pub const PSRAM_BASE: usize = axconfig::plat::PHYS_MEMORY_BASE;
++pub const PSRAM_SIZE: usize = axconfig::plat::PHYS_MEMORY_SIZE;
++
++/// Internal-SRAM DMA pool. Same range as the `shared-dma-pool` of the Linux
++/// device tree, and the loader's radio firmware never touches it.
++const SRAM_DMA_PADDR: usize = 0x2F04_0000;
++const SRAM_DMA_SIZE: usize = 0xE000;
++
++const SBI_EXT_CACHE: usize = 0x0900_0612;
++const SBI_CACHE_INV: usize = 1;
++const SBI_CACHE_WBACK: usize = 2;
++const SBI_CACHE_WBACK_INV: usize = 3;
++
++const SBI_EXT_BASE: usize = 0x10;
++const SBI_FID_PROBE_EXT: usize = 3;
++
++/// A physically contiguous buffer the device can reach.
++pub struct DmaBuf {
++    /// Address the device programs into its descriptor.
++    pub paddr: usize,
++    /// Address the CPU uses.
++    pub vaddr: usize,
++    pub size: usize,
++}
++
++impl DmaBuf {
++    /// # Safety
++    ///
++    /// The caller must hold exclusive ownership, including against devices.
++    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
++        unsafe { core::slice::from_raw_parts_mut(self.vaddr as *mut u8, self.size) }
++    }
++}
++
++struct Pool {
++    next: usize,
++    end: usize,
++}
++
++static POOL: SpinNoIrq<Pool> = SpinNoIrq::new(Pool {
++    next: SRAM_DMA_PADDR,
++    end: SRAM_DMA_PADDR + SRAM_DMA_SIZE,
++});
++
++/// Allocate a permanent device buffer in coherent SRAM. Alignment must be
++/// a power of two. Reserve descriptors and payloads together when probing.
++pub fn alloc_coherent(size: usize, align: usize) -> Option<DmaBuf> {
++    if size == 0 || !align.is_power_of_two() {
++        return None;
++    }
++    let align = align.max(4);
++    let mut pool = POOL.lock();
++    let start = pool.next.checked_add(align - 1)? & !(align - 1);
++    let end = start.checked_add(size)?;
++    if end > pool.end {
++        return None;
++    }
++    pool.next = end;
++    drop(pool);
++    let vaddr = phys_to_virt(pa!(start)).as_usize();
++    // SRAM keeps whatever the loader left there.
++    unsafe { core::ptr::write_bytes(vaddr as *mut u8, 0, size) };
++    Some(DmaBuf {
++        paddr: start,
++        vaddr,
++        size,
++    })
++}
++
++/// Order payloads, descriptor ownership and device MMIO on both sides
++/// of a DMA transfer, including when the buffers are uncached.
++#[inline]
++pub fn dma_fence() {
++    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) }
++}
++
++/// `sbi_ecall`, with the SBI return convention: `a0` is the error code and
++/// `a1` the value.
++#[inline]
++fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize) -> (usize, usize) {
++    let (err, val);
++    unsafe {
++        core::arch::asm!(
++            "ecall",
++            inlateout("a0") arg0 => err,
++            inlateout("a1") arg1 => val,
++            in("a6") fid,
++            in("a7") eid,
++            options(nostack),
++        );
++    }
++    (err, val)
++}
++
++/// Probe cache state: 0 = unknown, 1 = available, 2 = missing.
++static CACHE_OPS: AtomicU8 = AtomicU8::new(0);
++
++/// Whether the firmware implements the cache-maintenance SBI extension.
++pub fn cache_ops_available() -> bool {
++    match CACHE_OPS.load(Ordering::Relaxed) {
++        1 => true,
++        2 => false,
++        _ => {
++            let (err, val) = sbi_call(SBI_EXT_BASE, SBI_FID_PROBE_EXT, SBI_EXT_CACHE, 0);
++            let ok = err == 0 && val != 0;
++            CACHE_OPS.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
++            ok
++        }
++    }
++}
++
++fn sync_range(paddr: usize, size: usize, fid: usize) -> AxResult {
++    if size == 0 {
++        return Ok(());
++    }
++    let end = paddr.checked_add(size).ok_or(AxError::InvalidInput)?;
++    if paddr >= SRAM_DMA_PADDR && end <= SRAM_DMA_PADDR + SRAM_DMA_SIZE {
++        dma_fence();
++        return Ok(());
++    }
++    // Reject partial cache lines: an invalidate could discard a neighbour's
++    // dirty bytes. Pass the aligned allocation size, not the frame length.
++    if paddr < PSRAM_BASE
++        || end > PSRAM_BASE + PSRAM_SIZE
++        || (paddr | size) & (CACHE_LINE_SIZE - 1) != 0
++    {
++        return Err(AxError::InvalidInput);
++    }
++    if !cache_ops_available() {
++        return Err(AxError::Unsupported);
++    }
++    // OpenSBI serialises the engine and repeats write-backs for the erratum.
++    dma_fence();
++    let (err, _) = sbi_call(SBI_EXT_CACHE, fid, paddr, size);
++    dma_fence();
++    if err != 0 {
++        return Err(AxError::Io);
++    }
++    Ok(())
++}
++
++/// Writes dirty cache lines of a PSRAM range back to memory (CPU wrote, device
++/// will read).
++pub fn cache_wback(paddr: usize, size: usize) -> AxResult {
++    sync_range(paddr, size, SBI_CACHE_WBACK)
++}
++
++/// Invalidates cache lines of a PSRAM range (device wrote, CPU will read).
++pub fn cache_inv(paddr: usize, size: usize) -> AxResult {
++    sync_range(paddr, size, SBI_CACHE_INV)
++}
++
++/// Clean and invalidate before handing a bidirectional buffer to DMA.
++pub fn cache_wback_inv(paddr: usize, size: usize) -> AxResult {
++    sync_range(paddr, size, SBI_CACHE_WBACK_INV)
++}
++
++/// Exercise all three SBI operations on one private, whole PSRAM cache line.
++/// The field starts at offset zero and occupies the entire aligned object,
++/// so invalidation cannot discard a neighbouring stack variable.
++pub(crate) fn cache_selftest() -> AxResult {
++    #[repr(C, align(64))]
++    struct TestLine([u8; CACHE_LINE_SIZE]);
++
++    let mut line = TestLine([0x5a; CACHE_LINE_SIZE]);
++    let ptr = core::ptr::addr_of_mut!(line.0);
++    let paddr = virt_to_phys((ptr as usize).into()).as_usize();
++    if !(PSRAM_BASE..PSRAM_BASE + PSRAM_SIZE).contains(&paddr) {
++        return Err(AxError::InvalidInput);
++    }
++
++    cache_wback(paddr, CACHE_LINE_SIZE)?;
++    cache_inv(paddr, CACHE_LINE_SIZE)?;
++    // Force actual reloads after the cache controller has completed each op.
++    if unsafe { ptr.read_volatile() } != [0x5a; CACHE_LINE_SIZE] {
++        return Err(AxError::Io);
++    }
++    unsafe { ptr.write_volatile([0xa5; CACHE_LINE_SIZE]) };
++    cache_wback_inv(paddr, CACHE_LINE_SIZE)?;
++    if unsafe { ptr.read_volatile() } != [0xa5; CACHE_LINE_SIZE] {
++        return Err(AxError::Io);
++    }
++    Ok(())
++}
+diff --git a/kernel/src/eth.rs b/kernel/src/eth.rs
+new file mode 100644
+index 0000000..631e5e8
+--- /dev/null
++++ b/kernel/src/eth.rs
+@@ -0,0 +1,938 @@
++//! ESP32-S31 gigabit Ethernet: DesignWare GMAC 3.70a + YT8531 RGMII PHY.
++//!
++//! The RX interrupt wakes the network worker. Only the
++//! network stack drains the ring after the initial MAC loopback test.
++//! Descriptors and buffers live in the coherent SRAM pool in [`crate::dma`].
++//!
++//! The S31 register map and startup sequence follow ESP-IDF's emac_ll.h,
++//! emac_hal.h and emac_hal.c. Board wiring follows esp32s31_coreboard1.dts.
++
++use core::future::poll_fn;
++use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use core::task::{Poll, Waker};
++use core::time::Duration;
++
++use axconfig::devices::EMAC_IRQ;
++use axhal::mem::{pa, phys_to_virt};
++use axsync::spin::SpinNoIrq;
++use axtask::future::{block_on, timeout};
++
++use crate::dma;
++use crate::dma::dma_fence;
++
++// ---------------------------------------------------------------------------
++// Register map
++// ---------------------------------------------------------------------------
++
++const EMAC_BASE: usize = 0x2035_0000;
++
++const GMAC_CONTROL: usize = EMAC_BASE + 0x0000;
++const GMAC_FRAME_FILTER: usize = EMAC_BASE + 0x0004;
++const GMAC_MII_ADDR: usize = EMAC_BASE + 0x0010;
++const GMAC_MII_DATA: usize = EMAC_BASE + 0x0014;
++const GMAC_VERSION: usize = EMAC_BASE + 0x0020;
++const GMAC_DEBUG: usize = EMAC_BASE + 0x0024;
++const GMAC_INT_MASK: usize = EMAC_BASE + 0x003c;
++const GMAC_ADDR0_HIGH: usize = EMAC_BASE + 0x0040;
++const GMAC_ADDR0_LOW: usize = EMAC_BASE + 0x0044;
++const GMAC_RGSMIIIS: usize = EMAC_BASE + 0x00d8;
++
++const DMA_BUS_MODE: usize = EMAC_BASE + 0x1000;
++const DMA_XMT_POLL_DEMAND: usize = EMAC_BASE + 0x1004;
++const DMA_RCV_POLL_DEMAND: usize = EMAC_BASE + 0x1008;
++const DMA_RCV_BASE_ADDR: usize = EMAC_BASE + 0x100c;
++const DMA_TX_BASE_ADDR: usize = EMAC_BASE + 0x1010;
++const DMA_STATUS: usize = EMAC_BASE + 0x1014;
++const DMA_CONTROL: usize = EMAC_BASE + 0x1018;
++const DMA_INTR_ENA: usize = EMAC_BASE + 0x101c;
++const DMA_RX_WATCHDOG: usize = EMAC_BASE + 0x1024;
++const DMA_CUR_TX_BUF_ADDR: usize = EMAC_BASE + 0x1050;
++const DMA_CUR_RX_BUF_ADDR: usize = EMAC_BASE + 0x1054;
++const DMA_HW_FEATURE: usize = EMAC_BASE + 0x1058;
++
++// S31 GMAC: RI and NIS have matching bit positions in status and enable.
++const DMA_RX_COMPLETE: u32 = 1 << 6;
++const DMA_NORMAL_SUMMARY: u32 = 1 << 16;
++const DMA_LINE_INTR: u32 = 1 << 26;
++
++const CNNT_BASE: usize = 0x2035_9000;
++const CNNT_HP_EMAC_CTRL: usize = CNNT_BASE + 0x3c;
++const CNNT_EMAC_REF_CTRL: usize = CNNT_BASE + 0x40;
++const CNNT_RMII_PAD_CTRL: usize = CNNT_BASE + 0x44;
++const CNNT_RMII_CTRL: usize = CNNT_BASE + 0x48;
++const CNNT_RX_CTRL: usize = CNNT_BASE + 0x4c;
++const CNNT_TX_CTRL: usize = CNNT_BASE + 0x50;
++const CNNT_GMAC_CTRL0: usize = CNNT_BASE + 0x60;
++
++const HP_SYS_CLKRST: usize = 0x2058_7000;
++const HP_SYS_EMAC_CTRL0: usize = HP_SYS_CLKRST + 0xc8;
++
++const GPIO_BASE: usize = 0x2058_3000;
++const IO_MUX_BASE: usize = 0x2058_2000;
++const GPIO_FUNC_OUT_SEL: usize = GPIO_BASE + 0xaf4;
++const GPIO_FUNC_IN_SEL: usize = GPIO_BASE + 0x2f4;
++const GPIO_ENABLE_W1TS: usize = GPIO_BASE + 0x24;
++const GPIO_OUT_W1TS: usize = GPIO_BASE + 0x08;
++const GPIO_OUT_W1TC: usize = GPIO_BASE + 0x0c;
++
++const SIG_GPIO_OUT: u32 = 256;
++const SIG_MDC_OUT: u32 = 108;
++const SIG_MDO_OUT: u32 = 109;
++const SIG_MDI_IN: u32 = 107;
++
++const PIN_MDC: usize = 5;
++const PIN_MDIO: usize = 6;
++const PIN_PHY_RST: usize = 7;
++
++/// CNNT pad-group select: bit 1 hands GPIO13..19 to the GMAC, bit 0 hands
++/// GPIO20..25 to the SD host. Without it the RGMII pads stay disconnected and
++/// the MAC never sees its RX clock, which in turn keeps the DMA soft reset
++/// from ever completing.
++const CNNT_IO_MUX_CTRL: usize = 0x2058_83f4;
++const CNNT_IO_MUX_GMAC: u32 = 1 << 1;
++
++/// A GPIO-matrix input: bits 8:0 hold the pin number.
++const IN_SEL_MATRIX: u32 = 0x200;
++
++/// RGMII receive pins: (GPIO, GPIO-matrix input signal).
++const RGMII_INPUTS: [(usize, u32); 6] = [
++    (14, 184), // RXC
++    (15, 178), // RX_CTL / RXDV
++    (19, 179), // RXD0
++    (18, 180), // RXD1
++    (17, 181), // RXD2
++    (16, 182), // RXD3
++];
++/// RGMII transmit pins (IO MUX function 2, no matrix route needed).
++const RGMII_OUTPUTS: [usize; 6] = [13, 12, 8, 9, 10, 11]; // TXC, TX_CTL, TXD0..3
++
++/// MDC divider for the ~100 MHz CSR clock: 5 = divide by 124 (~0.8 MHz).
++const MDIO_CSRCLK: u32 = 5;
++
++/// 40 MHz crystal, the parent of the MPLL.
++const XTAL_HZ: u64 = 40_000_000;
++
++// MAC control bits.
++// S31 GMACCONFIG[1:0] selects the preamble length.
++const MAC_RE: u32 = 1 << 2;
++const MAC_TE: u32 = 1 << 3;
++const MAC_DM: u32 = 1 << 11;
++const MAC_FES: u32 = 1 << 14;
++const MAC_PS: u32 = 1 << 15;
++const MAC_LM: u32 = 1 << 12;
++const MAC_IPC: u32 = 1 << 10;
++
++// DMA bus mode.
++const DMA_SWR: u32 = 1 << 0;
++const DMA_ATDS: u32 = 1 << 7;
++const DMA_MB: u32 = 1 << 26;
++const DMA_AAL: u32 = 1 << 25;
++
++// DMA operation mode.
++const DMA_OP_SR: u32 = 1 << 1;
++const DMA_OP_ST: u32 = 1 << 13;
++const DMA_OP_OSF: u32 = 1 << 2;
++const DMA_OP_FTF: u32 = 1 << 20;
++
++// Descriptor status bits (enhanced and normal share these positions).
++const DES0_OWN: u32 = 1 << 31;
++const DES0_ES: u32 = 1 << 15;
++const DES0_FS: u32 = 1 << 9;
++const DES0_LS: u32 = 1 << 8;
++const DES0_FL_SHIFT: u32 = 16;
++const DES0_FL_MASK: u32 = 0x3fff << DES0_FL_SHIFT;
++
++// TX descriptor control bits.
++const TDES0_FS: u32 = 1 << 28;
++const TDES0_LS: u32 = 1 << 29;
++/// TDES3 points to the next descriptor. Bit 24 controls CRC replacement.
++const TDES0_TCH: u32 = 1 << 20;
++/// Enhanced RX descriptor: second address chained (RDES3 = next descriptor).
++const ERDES1_SAC: u32 = 1 << 14;
++
++pub(crate) const RX_DESCS: usize = 16;
++pub(crate) const TX_DESCS: usize = 8;
++pub(crate) const BUF_SIZE: usize = 1536;
++/// ESP32-S31 enhanced descriptors contain eight 32-bit words.
++const DESC_SIZE: usize = 32;
++
++/// Locally administered address; the chip has no MAC in efuse we can rely on.
++const MAC_ADDR: [u8; 6] = [0x02, 0x53, 0x31, 0x00, 0x00, 0x01];
++
++const ETH_TYPE_TEST: u16 = 0x88b5;
++
++// ---------------------------------------------------------------------------
++// MMIO helpers
++// ---------------------------------------------------------------------------
++
++#[inline]
++fn mmio(addr: usize) -> usize {
++    phys_to_virt(pa!(addr)).as_usize()
++}
++
++#[inline]
++fn rd(addr: usize) -> u32 {
++    unsafe { core::ptr::read_volatile(mmio(addr) as *const u32) }
++}
++
++#[inline]
++fn wr(addr: usize, value: u32) {
++    unsafe { core::ptr::write_volatile(mmio(addr) as *mut u32, value) }
++}
++
++fn log(msg: &str) {
++    axhal::console::write_bytes(msg.as_bytes());
++}
++
++static RX_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
++static RX_PENDING: AtomicBool = AtomicBool::new(false);
++// Only one consumer waits at a time (boot loopback, then the network worker).
++static RX_WAIT: SpinNoIrq<Option<Waker>> = SpinNoIrq::new(None);
++
++fn handle_rx_irq() {
++    let status = rd(DMA_STATUS);
++    // The DMA has a write-one-to-clear status register. In-band RGMII
++    // link changes have a separate read-to-clear latch in the MAC.
++    wr(DMA_STATUS, status);
++    if status & DMA_LINE_INTR != 0 {
++        let _ = rd(GMAC_RGSMIIIS);
++    }
++    dma_fence();
++    if status & DMA_RX_COMPLETE != 0 {
++        RX_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
++        if !RX_PENDING.swap(true, Ordering::Release) {
++            let waiter = RX_WAIT.lock().take();
++            if let Some(waker) = waiter {
++                waker.wake();
++            }
++        }
++    }
++}
++
++/// Install the level-triggered handler after DMA startup, before loopback.
++pub fn enable_rx_irq() -> Option<usize> {
++    let _guard = kernel_guard::NoPreemptIrqSave::new();
++    if !axhal::irq::register(EMAC_IRQ, handle_rx_irq) {
++        return None;
++    }
++    wr(DMA_INTR_ENA, DMA_RX_COMPLETE | DMA_NORMAL_SUMMARY);
++    dma_fence();
++    Some(EMAC_IRQ)
++}
++
++/// Number of observed DMA RX-complete interrupts, including loopback.
++pub fn rx_irq_count() -> usize {
++    RX_IRQ_COUNT.load(Ordering::Relaxed)
++}
++
++/// Wait for a receive notification or the next network timer deadline.
++/// A completion between the worker's last poll and its wait stays pending.
++pub fn wait_rx(duration: Duration) {
++    if RX_PENDING.swap(false, Ordering::Acquire) {
++        return;
++    }
++    let ready = poll_fn(|cx| {
++        // Serialize registration against the handler and recheck the flag
++        // before parking. Keep the worker wake outside the critical section.
++        let mut slot = RX_WAIT.lock();
++        if RX_PENDING.swap(false, Ordering::Acquire) {
++            return Poll::Ready(());
++        }
++        *slot = Some(cx.waker().clone());
++        Poll::Pending
++    });
++    let _ = block_on(timeout(Some(duration), ready));
++    let stale = RX_WAIT.lock().take();
++    drop(stale);
++}
++
++#[inline]
++fn dget(base: usize, idx: usize, word: usize) -> u32 {
++    unsafe { core::ptr::read_volatile((base + idx * DESC_SIZE + word * 4) as *const u32) }
++}
++
++#[inline]
++fn dset(base: usize, idx: usize, word: usize, value: u32) {
++    unsafe { core::ptr::write_volatile((base + idx * DESC_SIZE + word * 4) as *mut u32, value) }
++}
++
++// ---------------------------------------------------------------------------
++// Clock, pads, MDIO and PHY
++// ---------------------------------------------------------------------------
++
++fn io_mux(pin: usize, func: u32) {
++    let addr = IO_MUX_BASE + 4 * pin;
++    let mut v = rd(addr);
++    v = (v & !(0x7 << 12)) | (func << 12);
++    v = (v & !(0x3 << 10)) | (2 << 10); // drive strength
++    // Keep the input buffer on for every RGMII pad: the CNNT pads feed the
++    // MAC's clock and data paths back through it, so clearing FUN_IE on an
++    // output pad can starve the MAC's transmit engine even though the pad
++    // itself still toggles.
++    v |= 1 << 9;
++    wr(addr, v);
++}
++
++fn gpio_matrix_out(pin: usize, signal: u32) {
++    wr(GPIO_FUNC_OUT_SEL + 4 * pin, signal);
++    wr(GPIO_ENABLE_W1TS, 1 << pin);
++}
++
++fn gpio_matrix_in(pin: usize, signal: u32) {
++    // RGMII inputs and MDIO use the tested CoreBoard-1 matrix routing.
++    wr(
++        GPIO_FUNC_IN_SEL + 4 * signal as usize,
++        IN_SEL_MATRIX | pin as u32,
++    );
++}
++
++/// Enables the EMAC bus clock and pulses the block reset.
++fn clock_init() {
++    let v = rd(HP_SYS_EMAC_CTRL0);
++    wr(HP_SYS_EMAC_CTRL0, v | 1);
++
++    let v = rd(CNNT_HP_EMAC_CTRL);
++    wr(CNNT_HP_EMAC_CTRL, v | (1 << 1));
++    for _ in 0..10_000 {
++        core::hint::spin_loop();
++    }
++    wr(CNNT_HP_EMAC_CTRL, v & !(1 << 1));
++}
++
++/// RGMII interface mode, pad clocks and pins, exactly as the Linux glue does.
++fn rgmii_init() {
++    // GPIO13..19 only reach the GMAC when CNNT selects the pad group.
++    let sel = rd(CNNT_IO_MUX_CTRL);
++    wr(CNNT_IO_MUX_CTRL, sel | CNNT_IO_MUX_GMAC);
++
++    for (pin, sig) in RGMII_INPUTS {
++        io_mux(pin, 2);
++        gpio_matrix_in(pin, sig);
++    }
++    for pin in RGMII_OUTPUTS {
++        io_mux(pin, 2);
++    }
++    // The vendor device tree keeps the TX clock inside the SoC: the glue feeds
++    // the MAC from EMAC_REF and only drives TXC out on the pad, so the TX clock
++    // matrix input (signal 185) is left untouched.
++
++    // Interface mode: RGMII.
++    let mut v = rd(CNNT_GMAC_CTRL0);
++    v = (v & !(0x7 << 2)) | (1 << 2);
++    wr(CNNT_GMAC_CTRL0, v);
++
++    // No RMII pad clocks; the RMII clock pad drives the PHY reference.
++    let mut v = rd(CNNT_RMII_PAD_CTRL);
++    v &= !((1 << 1) | (1 << 2));
++    wr(CNNT_RMII_PAD_CTRL, v);
++
++    let mut v = rd(CNNT_RMII_CTRL);
++    v = (v & !((1 << 0) | (1 << 1) | (1 << 2))) | (1 << 2);
++    wr(CNNT_RMII_CTRL, v);
++
++    // RX clock from the RX_CLK pad, 180 degrees for the RGMII setup margin.
++    let mut v = rd(CNNT_RX_CTRL);
++    v &= !((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3));
++    v |= (1 << 0) | (1 << 2) | (1 << 3);
++    wr(CNNT_RX_CTRL, v);
++
++    // TX clock: only the 180 degree variant is enabled.
++    let mut v = rd(CNNT_TX_CTRL);
++    v &= !((1 << 0) | (1 << 2) | (1 << 3));
++    v |= 1 << 3;
++    wr(CNNT_TX_CTRL, v);
++}
++
++/// RGMII TX clock: 125 MHz at 1000M, 25 MHz at 100M, 2.5 MHz at 10M. The
++/// divider field holds DIV_NUM, so the real divider is DIV_NUM + 1. The
++/// source is the MPLL, whose rate the firmware programs for the PSRAM.
++fn set_ref_clock(hz: u32) {
++    let div = (mpll_hz() as u32 / hz).clamp(1, 256);
++    let mut v = rd(CNNT_EMAC_REF_CTRL);
++    v &= !(0x3 | (0xff << 8) | (1 << 2));
++    v |= (div - 1) << 8; // source stays MPLL (0)
++    v |= 1 << 2; // gate on
++    wr(CNNT_EMAC_REF_CTRL, v);
++}
++
++/// MPLL = XTAL * (FB + 1) / (REF + 1), from LP_AONCLKRST.
++fn mpll_hz() -> u64 {
++    const LP_MSPI_DIV: usize = 0x2070_1054;
++    let v = rd(LP_MSPI_DIV);
++    let fb = ((v >> 3) & 0x1f) as u64 + 1;
++    let rf = (v & 0x7) as u64 + 1;
++    XTAL_HZ * fb / rf
++}
++
++fn mdio_init() {
++    io_mux(PIN_MDC, 1);
++    io_mux(PIN_MDIO, 1);
++    gpio_matrix_out(PIN_MDC, SIG_MDC_OUT);
++    gpio_matrix_out(PIN_MDIO, SIG_MDO_OUT);
++    gpio_matrix_in(PIN_MDIO, SIG_MDI_IN);
++}
++
++fn phy_reset() {
++    io_mux(PIN_PHY_RST, 1);
++    wr(GPIO_FUNC_OUT_SEL + 4 * PIN_PHY_RST, SIG_GPIO_OUT);
++    wr(GPIO_ENABLE_W1TS, 1 << PIN_PHY_RST);
++    // YT8531 reset is active low: 10 ms low, then 50 ms before MDIO.
++    wr(GPIO_OUT_W1TC, 1 << PIN_PHY_RST);
++    axtask::sleep(Duration::from_millis(10));
++    wr(GPIO_OUT_W1TS, 1 << PIN_PHY_RST);
++    axtask::sleep(Duration::from_millis(50));
++}
++
++fn mdio_cmd(dev: u32, reg: u32, write: bool) -> u32 {
++    (dev << 11) | (reg << 6) | (MDIO_CSRCLK << 2) | ((write as u32) << 1)
++}
++
++fn mdio_wait_idle() -> bool {
++    for _ in 0..200_000 {
++        if rd(GMAC_MII_ADDR) & 1 == 0 {
++            return true;
++        }
++        core::hint::spin_loop();
++    }
++    false
++}
++
++fn mdio_read(dev: u32, reg: u32) -> Result<u16, ()> {
++    if !mdio_wait_idle() {
++        return Err(());
++    }
++    wr(GMAC_MII_ADDR, mdio_cmd(dev, reg, false) | 1);
++    if !mdio_wait_idle() {
++        return Err(());
++    }
++    Ok((rd(GMAC_MII_DATA) & 0xffff) as u16)
++}
++
++fn mdio_write(dev: u32, reg: u32, value: u16) -> Result<(), ()> {
++    if !mdio_wait_idle() {
++        return Err(());
++    }
++    wr(GMAC_MII_DATA, value as u32);
++    wr(GMAC_MII_ADDR, mdio_cmd(dev, reg, true) | 1);
++    if !mdio_wait_idle() {
++        return Err(());
++    }
++    Ok(())
++}
++
++fn phy_ext_read(dev: u32, ext: u16) -> Result<u16, ()> {
++    mdio_write(dev, 0x1e, ext)?;
++    mdio_read(dev, 0x1f)
++}
++
++fn phy_ext_write(dev: u32, ext: u16, value: u16) -> Result<(), ()> {
++    mdio_write(dev, 0x1e, ext)?;
++    mdio_write(dev, 0x1f, value)
++}
++
++fn find_phy() -> Option<u32> {
++    for addr in 0..32u32 {
++        let id1 = mdio_read(addr, 2).unwrap_or(0xffff);
++        let id2 = mdio_read(addr, 3).unwrap_or(0xffff);
++        // The delay and resolved link registers below are specific to YT8531.
++        if id1 == 0x4f51 && id2 & 0xfff0 == 0xe910 {
++            log(&alloc::format!(
++                "[s31-eth] PHY at addr {addr}: id1=0x{id1:04x} id2=0x{id2:04x}\r\n"
++            ));
++            return Some(addr);
++        }
++    }
++    None
++}
++
++/// Match the CoreBoard-1 Linux motorcomm driver's default RGMII-ID timing.
++fn yt8531_start(addr: u32) -> Result<(), ()> {
++    const CHIP_CONFIG: u16 = 0xa001;
++    const RGMII_CONFIG: u16 = 0xa003;
++    const EXTRA_RX_DELAY: u16 = 1 << 8;
++    const DELAY_MASK: u16 = (0xf << 10) | 0xf;
++    const DELAYS: u16 = (13 << 10) | 13;
++
++    let bmcr = mdio_read(addr, 0)?;
++    mdio_write(addr, 0, (bmcr | (1 << 12)) & !(1 << 9))?;
++
++    // RX and gigabit TX each need 13 x 150 ps. Disable the additive 1.9 ns
++    // RX delay and preserve the separate 10/100 TX field in bits 7:4.
++    let chip = phy_ext_read(addr, CHIP_CONFIG)?;
++    let rgmii = phy_ext_read(addr, RGMII_CONFIG)?;
++    phy_ext_write(addr, CHIP_CONFIG, chip & !EXTRA_RX_DELAY)?;
++    phy_ext_write(addr, RGMII_CONFIG, (rgmii & !DELAY_MASK) | DELAYS)?;
++    let chip_after = phy_ext_read(addr, CHIP_CONFIG)?;
++    let rgmii_after = phy_ext_read(addr, RGMII_CONFIG)?;
++    log(&alloc::format!(
++        "[s31-eth] YT8531 RGMII-ID A001={chip:04x}->{chip_after:04x} A003={rgmii:04x}->{rgmii_after:04x}\r\n"
++    ));
++    if chip_after & EXTRA_RX_DELAY != 0 || rgmii_after & DELAY_MASK != DELAYS {
++        return Err(());
++    }
++
++    mdio_write(addr, 4, 0x01e1)?; // 10/100 full and half
++    mdio_write(addr, 9, 0x0200)?; // 1000BASE-T full duplex
++    mdio_write(addr, 0, 0x1300) // autoneg enable + restart
++}
++
++/// YT8531 PHY-specific status (0x11) reports the negotiated mode.
++/// The speed bits in BMSR and extended status are local capabilities.
++fn phy_link(addr: u32) -> (bool, u32, bool) {
++    const LINK: u16 = 1 << 10;
++    const RESOLVED: u16 = 1 << 11;
++    const FULL_DUPLEX: u16 = 1 << 13;
++    let status = mdio_read(addr, 0x11).unwrap_or(0);
++    if status & (LINK | RESOLVED) != (LINK | RESOLVED) {
++        return (false, 0, false);
++    }
++    let speed = match status >> 14 {
++        0 => 10,
++        1 => 100,
++        2 => 1000,
++        _ => return (false, 0, false),
++    };
++    (true, speed, status & FULL_DUPLEX != 0)
++}
++
++// ---------------------------------------------------------------------------
++// Driver
++// ---------------------------------------------------------------------------
++
++/// S31 DWMAC with interrupt-driven receive and synchronous transmit.
++pub struct Eth {
++    rx_base: usize,
++    tx_base: usize,
++    rx_ring_paddr: usize,
++    tx_ring_paddr: usize,
++    rx_buf_paddr: usize,
++    rx_buf_vaddr: usize,
++    tx_buf_paddr: usize,
++    tx_buf_vaddr: usize,
++    rx_cur: usize,
++    tx_head: usize,
++    pub mac: [u8; 6],
++    pub phy_addr: u32,
++    pub link_up: bool,
++    pub speed: u32,
++    pub duplex_full: bool,
++    pub tx_frames: u32,
++    pub tx_errors: u32,
++    pub rx_frames: u32,
++    pub rx_errors: u32,
++}
++
++impl Eth {
++    /// Powers the MAC up and brings the link and the DMA engine online.
++    pub fn new() -> Option<Eth> {
++        match dma::cache_selftest() {
++            Ok(()) => log("[s31-dma] PSRAM cache OK: wback + inv, wback_inv, 64-byte readback\r\n"),
++            Err(err) => log(&alloc::format!("[s31-dma] PSRAM cache FAILED: {err:?}\r\n")),
++        }
++        log("[s31-eth] GMAC 3.70a: clock, RGMII pads and PHY reset\r\n");
++        clock_init();
++        rgmii_init();
++        log(&alloc::format!(
++            "[s31-eth] MPLL={} MHz ref_ctrl=0x{:08x}\r\n",
++            mpll_hz() / 1_000_000,
++            rd(CNNT_EMAC_REF_CTRL)
++        ));
++        set_ref_clock(125_000_000);
++        mdio_init();
++        phy_reset();
++
++        let phy_addr = find_phy()?;
++        mdio_write(phy_addr, 0, 0x8000).ok()?; // PHY soft reset
++        axtask::sleep(Duration::from_millis(100));
++        if yt8531_start(phy_addr).is_err() {
++            log("[s31-eth] YT8531 MDIO or delay readback failed\r\n");
++            return None;
++        }
++        log("[s31-eth] autoneg started, waiting for the link...\r\n");
++
++        let mut link = (false, 0u32, false);
++        for _ in 0..60 {
++            link = phy_link(phy_addr);
++            if link.0 {
++                break;
++            }
++            axtask::sleep(Duration::from_millis(100));
++        }
++        if !link.0 {
++            log(&alloc::format!(
++                "[s31-eth] link down (BMSR=0x{:04x}), DMA test continues\r\n",
++                mdio_read(phy_addr, 1).unwrap_or(0)
++            ));
++        } else {
++            log(&alloc::format!(
++                "[s31-eth] LINK UP: {} Mbps {} duplex\r\n",
++                link.1,
++                if link.2 { "full" } else { "half" }
++            ));
++        }
++
++        let mut eth = Eth {
++            rx_base: 0,
++            tx_base: 0,
++            rx_ring_paddr: 0,
++            tx_ring_paddr: 0,
++            rx_buf_paddr: 0,
++            rx_buf_vaddr: 0,
++            tx_buf_paddr: 0,
++            tx_buf_vaddr: 0,
++            rx_cur: 0,
++            tx_head: 0,
++            mac: MAC_ADDR,
++            phy_addr,
++            link_up: link.0,
++            // Provide a local full-duplex clock for the offline self-test.
++            speed: if link.0 { link.1 } else { 100 },
++            duplex_full: !link.0 || link.2,
++            tx_frames: 0,
++            tx_errors: 0,
++            rx_frames: 0,
++            rx_errors: 0,
++        };
++
++        // Software reset affects both blocks. Configure everything with the
++        // engines stopped, including the negotiated RGMII reference clock.
++        Self::reset()?;
++        eth.mac_init();
++        Self::dma_init()?;
++        eth.apply_link();
++        if !eth.alloc_rings() {
++            log("[s31-eth] out of DMA memory in the SRAM pool\r\n");
++            return None;
++        }
++        eth.start();
++        Some(eth)
++    }
++
++    fn alloc_rings(&mut self) -> bool {
++        // Reserve the whole DMA layout in one operation. A failed probe
++        // must not consume just the descriptors or one of the two queues.
++        const RX_OFFSET: usize = (RX_DESCS + TX_DESCS) * DESC_SIZE;
++        const TX_OFFSET: usize = RX_OFFSET + RX_DESCS * BUF_SIZE;
++        const TOTAL: usize = TX_OFFSET + TX_DESCS * BUF_SIZE;
++        let Some(rings) = dma::alloc_coherent(TOTAL, dma::CACHE_LINE_SIZE) else {
++            return false;
++        };
++
++        self.rx_base = rings.vaddr;
++        self.tx_base = rings.vaddr + RX_DESCS * DESC_SIZE;
++        self.rx_ring_paddr = rings.paddr;
++        self.tx_ring_paddr = rings.paddr + RX_DESCS * DESC_SIZE;
++        self.rx_buf_paddr = rings.paddr + RX_OFFSET;
++        self.rx_buf_vaddr = rings.vaddr + RX_OFFSET;
++        self.tx_buf_paddr = rings.paddr + TX_OFFSET;
++        self.tx_buf_vaddr = rings.vaddr + TX_OFFSET;
++
++        log(&alloc::format!(
++            "[s31-eth] DMA rings in SRAM: rx=0x{:08x} tx=0x{:08x} size={} KiB\r\n",
++            rings.paddr,
++            rings.paddr + RX_DESCS * DESC_SIZE,
++            rings.size / 1024
++        ));
++        true
++    }
++
++    fn reset() -> Option<()> {
++        wr(DMA_BUS_MODE, rd(DMA_BUS_MODE) | DMA_SWR);
++        for _ in 0..100 {
++            if rd(DMA_BUS_MODE) & DMA_SWR == 0 {
++                return Some(());
++            }
++            axtask::sleep(Duration::from_millis(1));
++        }
++        log("[s31-eth] DMA reset timeout\r\n");
++        None
++    }
++
++    fn mac_init(&self) {
++        // Seven-byte preamble, 96-bit IFG, watchdog and jabber timers on.
++        // Keep broadcast and station filtering, with RX checksum offload.
++        wr(GMAC_INT_MASK, u32::MAX);
++        wr(GMAC_CONTROL, MAC_PS | MAC_FES | MAC_DM | MAC_IPC);
++        wr(GMAC_FRAME_FILTER, 0);
++
++        // Perfect filter for our station address.
++        let [m0, m1, m2, m3, m4, m5] = self.mac;
++        wr(GMAC_ADDR0_HIGH, ((m5 as u32) << 8 | m4 as u32) | (1 << 31));
++        wr(
++            GMAC_ADDR0_LOW,
++            (m3 as u32) << 24 | (m2 as u32) << 16 | (m1 as u32) << 8 | m0 as u32,
++        );
++    }
++
++    fn dma_init() -> Option<()> {
++        // Both thresholds are 64 bytes. RX has only 256 bytes of FIFO.
++        // Wait for the flush to complete before another operation-mode write.
++        wr(DMA_CONTROL, DMA_OP_FTF);
++        for _ in 0..200_000 {
++            if rd(DMA_CONTROL) & DMA_OP_FTF == 0 {
++                wr(DMA_CONTROL, DMA_OP_OSF);
++                // Shared 16-beat PBL, no x8 multiplier on the S31 AXI bus.
++                wr(DMA_BUS_MODE, DMA_MB | DMA_AAL | (16 << 8) | DMA_ATDS);
++                return Some(());
++            }
++            core::hint::spin_loop();
++        }
++        log("[s31-eth] TX FIFO flush timeout\r\n");
++        None
++    }
++
++    fn rx_ring_init(&mut self) {
++        for i in 0..RX_DESCS {
++            let buf = self.rx_buf_paddr + i * BUF_SIZE;
++            let next = self.rx_ring_paddr + ((i + 1) % RX_DESCS) * DESC_SIZE;
++            // Chained: RDES3 holds the next descriptor, RDES1 bit 14 marks it.
++            dset(self.rx_base, i, 3, next as u32);
++            dset(self.rx_base, i, 2, buf as u32);
++            dset(self.rx_base, i, 1, BUF_SIZE as u32 | ERDES1_SAC);
++            dset(self.rx_base, i, 0, DES0_OWN);
++        }
++        self.rx_cur = 0;
++    }
++
++    fn tx_ring_init(&mut self) {
++        for i in 0..TX_DESCS {
++            let next = self.tx_ring_paddr + ((i + 1) % TX_DESCS) * DESC_SIZE;
++            let buf = self.tx_buf_paddr + i * BUF_SIZE;
++            dset(self.tx_base, i, 3, next as u32);
++            dset(self.tx_base, i, 2, buf as u32);
++            dset(self.tx_base, i, 1, BUF_SIZE as u32);
++            dset(self.tx_base, i, 0, TDES0_TCH);
++        }
++        self.tx_head = 0;
++    }
++
++    fn start(&mut self) {
++        self.rx_ring_init();
++        self.tx_ring_init();
++        dma_fence();
++        wr(DMA_RCV_BASE_ADDR, self.rx_ring_paddr as u32);
++        wr(DMA_TX_BASE_ADDR, self.tx_ring_paddr as u32);
++        wr(DMA_RX_WATCHDOG, 0);
++        wr(DMA_INTR_ENA, 0); // Arm RX once the local handler is registered.
++        wr(DMA_STATUS, u32::MAX);
++
++        // emac_hal_start: starting TX DMA before MAC TE can hang the MAC.
++        wr(GMAC_CONTROL, rd(GMAC_CONTROL) | MAC_TE);
++        wr(DMA_CONTROL, rd(DMA_CONTROL) | DMA_OP_ST);
++        wr(DMA_CONTROL, rd(DMA_CONTROL) | DMA_OP_SR);
++        wr(GMAC_CONTROL, rd(GMAC_CONTROL) | MAC_RE);
++
++        log(&alloc::format!(
++            "[s31-eth] GMAC=0x{:08x} hw=0x{:08x} bus=0x{:08x} op=0x{:08x} mac=0x{:08x}\r\n",
++            rd(GMAC_VERSION),
++            rd(DMA_HW_FEATURE),
++            rd(DMA_BUS_MODE),
++            rd(DMA_CONTROL),
++            rd(GMAC_CONTROL)
++        ));
++    }
++
++    /// Programs the MAC and the TX clock for the negotiated speed.
++    fn apply_link(&mut self) {
++        let hz = match self.speed {
++            1000 => 125_000_000,
++            100 => 25_000_000,
++            _ => 2_500_000,
++        };
++        set_ref_clock(hz);
++
++        let mut ctrl = rd(GMAC_CONTROL);
++        ctrl &= !(MAC_PS | MAC_FES | MAC_DM);
++        if self.speed != 1000 {
++            ctrl |= MAC_PS; // MII timing for 10/100
++        }
++        if self.speed == 100 {
++            ctrl |= MAC_FES;
++        }
++        if self.duplex_full {
++            ctrl |= MAC_DM;
++        }
++        wr(GMAC_CONTROL, ctrl);
++        log(&alloc::format!(
++            "[s31-eth] speed {} Mb/s: ref_ctrl=0x{:08x} mac_ctrl=0x{:08x}\r\n",
++            self.speed,
++            rd(CNNT_EMAC_REF_CTRL),
++            rd(GMAC_CONTROL)
++        ));
++    }
++
++    /// Re-reads the PHY and applies a speed change.
++    pub fn poll_link(&mut self) {
++        let (up, speed, full) = phy_link(self.phy_addr);
++        if up != self.link_up || (up && (speed != self.speed || full != self.duplex_full)) {
++            log(&alloc::format!(
++                "[s31-eth] link {}: {} Mbps {} duplex\r\n",
++                if up { "up" } else { "down" },
++                speed,
++                if full { "full" } else { "half" }
++            ));
++            self.link_up = up;
++            self.speed = speed;
++            self.duplex_full = full;
++            if up {
++                self.apply_link();
++            }
++        }
++    }
++
++    /// Whether the next descriptor is available for a transmission.
++    pub fn can_transmit(&self) -> bool {
++        dget(self.tx_base, self.tx_head, 0) & DES0_OWN == 0
++    }
++
++    /// Whether at least one completed descriptor is ready to drain.
++    pub fn can_receive(&self) -> bool {
++        dget(self.rx_base, self.rx_cur, 0) & DES0_OWN == 0
++    }
++
++    /// Fills the next TX descriptor and rings the doorbell.
++    fn start_tx(&mut self, frame: &[u8]) -> Option<usize> {
++        if frame.is_empty() || frame.len() > BUF_SIZE {
++            return None;
++        }
++        let i = self.tx_head;
++        if !self.can_transmit() {
++            self.tx_errors += 1;
++            return None;
++        }
++        dma_fence();
++        let va = self.tx_buf_vaddr + i * BUF_SIZE;
++        unsafe {
++            core::ptr::copy_nonoverlapping(frame.as_ptr(), va as *mut u8, frame.len());
++        }
++        dset(self.tx_base, i, 1, frame.len() as u32);
++        let flags = TDES0_FS | TDES0_LS | TDES0_TCH;
++        dma_fence();
++        dset(self.tx_base, i, 0, flags | DES0_OWN);
++        self.tx_head = (i + 1) % TX_DESCS;
++        dma_fence();
++        wr(DMA_XMT_POLL_DEMAND, 0);
++        Some(i)
++    }
++
++    /// Waits for the DMA to release a descriptor, re-ringing the doorbell
++    /// between rounds in case it polled before the owner bit was visible.
++    fn wait_tx(&mut self, i: usize, rounds: u32) -> bool {
++        for _ in 0..rounds {
++            for _ in 0..200_000 {
++                let status = dget(self.tx_base, i, 0);
++                if status & DES0_OWN == 0 {
++                    if status & DES0_ES != 0 {
++                        self.tx_errors += 1;
++                        log(&alloc::format!(
++                            "[s31-eth] tx error: tdes0=0x{status:08x}\r\n"
++                        ));
++                        return false;
++                    }
++                    self.tx_frames += 1;
++                    return true;
++                }
++                core::hint::spin_loop();
++            }
++            dma_fence();
++            wr(DMA_XMT_POLL_DEMAND, 0);
++        }
++        self.tx_errors += 1;
++        log(&alloc::format!(
++            "[s31-eth] tx timeout: tdes0=0x{:08x} dma=0x{:08x} debug=0x{:08x} cur_tx=0x{:08x}\r\n",
++            dget(self.tx_base, i, 0),
++            rd(DMA_STATUS),
++            rd(GMAC_DEBUG),
++            rd(DMA_CUR_TX_BUF_ADDR)
++        ));
++        false
++    }
++
++    /// Queues one frame and waits for the DMA to release the descriptor.
++    pub fn send_frame(&mut self, frame: &[u8]) -> bool {
++        let Some(i) = self.start_tx(frame) else {
++            return false;
++        };
++        self.wait_tx(i, 4)
++    }
++
++    /// Returns one received frame, copying it into `out`.
++    pub fn poll_rx(&mut self, out: &mut [u8]) -> Option<usize> {
++        let i = self.rx_cur;
++        let des0 = dget(self.rx_base, i, 0);
++        if des0 & DES0_OWN != 0 {
++            return None;
++        }
++        dma_fence();
++        // With automatic stripping disabled the reported length includes FCS.
++        let len = ((des0 & DES0_FL_MASK) >> DES0_FL_SHIFT) as usize;
++        let ok = des0 & (DES0_ES | DES0_FS | DES0_LS) == (DES0_FS | DES0_LS)
++            && (18..=BUF_SIZE).contains(&len)
++            && len - 4 <= out.len();
++        if ok {
++            let va = self.rx_buf_vaddr + i * BUF_SIZE;
++            unsafe {
++                core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), len - 4);
++            }
++        }
++
++        // RDES1..3 stay intact, including the link to the next descriptor.
++        dma_fence();
++        dset(self.rx_base, i, 0, DES0_OWN);
++        dma_fence();
++        wr(DMA_RCV_POLL_DEMAND, 0);
++        self.rx_cur = (i + 1) % RX_DESCS;
++
++        if !ok {
++            self.rx_errors += 1;
++            log(&alloc::format!(
++                "[s31-eth] rx error: rdes0=0x{des0:08x} len={len}\r\n"
++            ));
++            return None;
++        }
++        self.rx_frames += 1;
++        Some(len - 4)
++    }
++
++    /// Require a completed transmission and the exact frame, excluding FCS.
++    pub fn loopback_selftest(&mut self) -> bool {
++        let mut frame = [0u8; 64];
++        frame[..6].copy_from_slice(&self.mac);
++        frame[6..12].copy_from_slice(&self.mac);
++        frame[12..14].copy_from_slice(&ETH_TYPE_TEST.to_be_bytes());
++        for (i, byte) in frame.iter_mut().enumerate().skip(14) {
++            *byte = i as u8;
++        }
++
++        let ctrl = rd(GMAC_CONTROL);
++        let irqs_before = rx_irq_count();
++        wr(GMAC_CONTROL, ctrl | MAC_LM | MAC_DM);
++        let sent = self.send_frame(&frame);
++        let mut buf = [0u8; BUF_SIZE];
++        let mut matched = false;
++        for _ in 0..20 {
++            if self.poll_rx(&mut buf) == Some(frame.len()) && buf[..frame.len()] == frame {
++                matched = true;
++                break;
++            }
++            wait_rx(Duration::from_millis(1));
++        }
++        wr(GMAC_CONTROL, ctrl);
++        log(&alloc::format!(
++            "[s31-eth] RX IRQ {EMAC_IRQ}: enabled=0x{:08x} completions={}\r\n",
++            rd(DMA_INTR_ENA),
++            rx_irq_count().wrapping_sub(irqs_before)
++        ));
++        if sent && matched {
++            log("[s31-eth] loopback OK: 64 bytes, full frame matches\r\n");
++            true
++        } else {
++            log(&alloc::format!(
++                "[s31-eth] loopback FAILED (tx={sent}, match={matched}) dma=0x{:08x} cur_rx=0x{:08x}\r\n",
++                rd(DMA_STATUS),
++                rd(DMA_CUR_RX_BUF_ADDR)
++            ));
++            false
++        }
++    }
++}
+diff --git a/kernel/src/ipi_test.rs b/kernel/src/ipi_test.rs
+new file mode 100644
+index 0000000..eacca90
+--- /dev/null
++++ b/kernel/src/ipi_test.rs
+@@ -0,0 +1,57 @@
++//! Exercise the ordinary inter-processor interrupts on both CPUs during boot.
++
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++use axhal::irq::{self, IPI_IRQ, IpiTarget};
++use axhal::time::monotonic_time_nanos;
++
++const ROUNDS: usize = 64;
++const TIMEOUT_NS: u64 = 500_000_000;
++static REQUESTS: AtomicUsize = AtomicUsize::new(0);
++static REPLIES: AtomicUsize = AtomicUsize::new(0);
++
++fn on_ipi() {
++    if axhal::percpu::this_cpu_id() == 1 {
++        REQUESTS.fetch_add(1, Ordering::Release);
++        irq::send_ipi(IPI_IRQ, IpiTarget::Other { cpu_id: 0 });
++    } else {
++        REPLIES.fetch_add(1, Ordering::Release);
++    }
++}
++
++/// Run once on the boot CPU after both CPUs have enabled interrupts.
++pub fn test_ipi() {
++    if axhal::cpu_num() != 2 {
++        return;
++    }
++    // An application using axipi already owns this interrupt.
++    if !irq::register(IPI_IRQ, on_ipi) {
++        axhal::console::write_bytes(b"[s31-ipi] skipped: handler in use\r\n");
++        return;
++    }
++
++    // HP_SYS uses level interrupts. Keep only one request outstanding so that
++    // consecutive writes to a pending slot cannot merge into a single IRQ.
++    let start = monotonic_time_nanos();
++    'rounds: for round in 1..=ROUNDS {
++        irq::send_ipi(IPI_IRQ, IpiTarget::Other { cpu_id: 1 });
++        while REPLIES.load(Ordering::Acquire) < round {
++            if monotonic_time_nanos() - start >= TIMEOUT_NS {
++                break 'rounds;
++            }
++            core::hint::spin_loop();
++        }
++    }
++    let _ = irq::unregister(IPI_IRQ);
++    let requests = REQUESTS.load(Ordering::Acquire);
++    let replies = REPLIES.load(Ordering::Acquire);
++    let status = if requests == ROUNDS && replies == ROUNDS {
++        "PASS"
++    } else {
++        "FAIL"
++    };
++    let message = alloc::format!(
++        "[s31-ipi] {status} cpu0->cpu1={requests} cpu1->cpu0={replies} expected={ROUNDS}\r\n"
++    );
++    axhal::console::write_bytes(message.as_bytes());
++}
+diff --git a/kernel/src/lib.rs b/kernel/src/lib.rs
+index 47af6b9..f168a98 100644
+--- a/kernel/src/lib.rs
++++ b/kernel/src/lib.rs
+@@ -18,6 +18,15 @@ pub mod entry;
+ #[cfg(feature = "esp32s31")]
+ pub mod board;
+ 
++#[cfg(feature = "esp32s31")]
++pub mod dma;
++
++#[cfg(feature = "esp32s31")]
++pub mod eth;
++
++#[cfg(feature = "esp32s31")]
++pub mod net_s31;
++
+ mod config;
+ mod file;
+ mod mm;
+diff --git a/kernel/src/net_s31.rs b/kernel/src/net_s31.rs
+new file mode 100644
+index 0000000..8a56b84
+--- /dev/null
++++ b/kernel/src/net_s31.rs
+@@ -0,0 +1,180 @@
++//! Connect the S31 GMAC to the same axnet-ng service used by socket syscalls.
++
++use alloc::{boxed::Box, sync::Arc};
++use core::time::Duration;
++
++use axdriver::prelude::{
++    BaseDriverOps, DevError, DevResult, DeviceType, EthernetAddress, NetBuf, NetBufPool, NetBufPtr,
++    NetDriverOps,
++};
++use axhal::time::monotonic_time;
++
++use crate::eth::{self, Eth};
++
++struct S31Nic {
++    eth: Eth,
++    irq: Option<usize>,
++    pool: Arc<NetBufPool>,
++    next_link_check: Duration,
++    next_report: Duration,
++}
++
++impl S31Nic {
++    fn probe() -> Option<(Self, usize)> {
++        // EthernetDevice handles one RX frame at a time and may transmit an
++        // ARP reply while still holding it. DMA uses its own SRAM rings.
++        let pool = NetBufPool::new(2, eth::BUF_SIZE).ok()?;
++        let mut eth = Eth::new()?;
++        let (irq, cpu) = {
++            let _guard = kernel_guard::NoPreemptIrqSave::new();
++            (eth::enable_rx_irq(), axhal::percpu::this_cpu_id())
++        };
++        eth.loopback_selftest();
++        Some((
++            Self {
++                eth,
++                irq,
++                pool,
++                next_link_check: monotonic_time(),
++                next_report: Duration::ZERO,
++            },
++            cpu,
++        ))
++    }
++}
++
++impl BaseDriverOps for S31Nic {
++    fn device_name(&self) -> &str {
++        "esp32s31-gmac"
++    }
++
++    fn device_type(&self) -> DeviceType {
++        DeviceType::Net
++    }
++
++    fn irq_num(&self) -> Option<usize> {
++        // The dedicated worker owns the hardware IRQ. Register socket
++        // waiters with EthernetDevice so they wake after a packet is queued.
++        None
++    }
++}
++
++impl NetDriverOps for S31Nic {
++    fn mac_address(&self) -> EthernetAddress {
++        EthernetAddress(self.eth.mac)
++    }
++
++    fn can_transmit(&self) -> bool {
++        self.eth.can_transmit()
++    }
++
++    fn can_receive(&self) -> bool {
++        self.eth.can_receive()
++    }
++
++    fn rx_queue_size(&self) -> usize {
++        eth::RX_DESCS
++    }
++
++    fn tx_queue_size(&self) -> usize {
++        eth::TX_DESCS
++    }
++
++    fn receive(&mut self) -> DevResult<NetBufPtr> {
++        let now = monotonic_time();
++        if now >= self.next_link_check {
++            self.eth.poll_link();
++            self.next_link_check = now + Duration::from_millis(500);
++            if now >= self.next_report {
++                self.next_report = now + Duration::from_secs(10);
++                axhal::console::write_bytes(
++                    alloc::format!(
++                        "[s31-net] irq={} rx={} tx={} rxerr={} txerr={} free_pages={}\r\n",
++                        eth::rx_irq_count(),
++                        self.eth.rx_frames,
++                        self.eth.tx_frames,
++                        self.eth.rx_errors,
++                        self.eth.tx_errors,
++                        axalloc::global_allocator().available_pages()
++                    )
++                    .as_bytes(),
++                );
++            }
++        }
++        if !self.can_receive() {
++            return Err(DevError::Again);
++        }
++        let mut packet = self.pool.alloc_boxed().ok_or(DevError::NoMemory)?;
++        let len = self
++            .eth
++            .poll_rx(packet.raw_buf_mut())
++            .ok_or(DevError::Again)?;
++        packet.set_packet_len(len);
++        Ok(packet.into_buf_ptr())
++    }
++
++    fn recycle_rx_buffer(&mut self, rx_buf: NetBufPtr) -> DevResult {
++        // SAFETY: EthernetDevice returns the unique pointer from receive once.
++        drop(unsafe { NetBuf::from_buf_ptr(rx_buf) });
++        Ok(())
++    }
++
++    fn alloc_tx_buffer(&mut self, size: usize) -> DevResult<NetBufPtr> {
++        if size > eth::BUF_SIZE {
++            return Err(DevError::InvalidParam);
++        }
++        let mut packet = self.pool.alloc_boxed().ok_or(DevError::NoMemory)?;
++        packet.set_packet_len(size);
++        Ok(packet.into_buf_ptr())
++    }
++
++    fn transmit(&mut self, tx_buf: NetBufPtr) -> DevResult {
++        // SAFETY: EthernetDevice hands back the unique pointer allocated above.
++        // The synchronous send copies into SRAM before this buffer is dropped.
++        let packet = unsafe { NetBuf::from_buf_ptr(tx_buf) };
++        if self.eth.send_frame(packet.packet()) {
++            Ok(())
++        } else {
++            Err(DevError::Io)
++        }
++    }
++
++    fn recycle_tx_buffers(&mut self) -> DevResult {
++        Ok(())
++    }
++}
++
++/// Install loopback and the board NIC before userspace starts opening sockets.
++pub fn init() {
++    let ip = option_env!("S31_IP").unwrap_or("192.168.1.51");
++    let gateway = option_env!("S31_GW").unwrap_or("192.168.1.50");
++    let task = axtask::TaskInner::new(network_task, "s31-net".into(), axconfig::TASK_STACK_SIZE);
++    let nic = if let Some((dev, cpu)) = S31Nic::probe() {
++        // Keep the timeout and its cancellation on the same CPU as RX IRQs.
++        let mut mask = axtask::AxCpuMask::new();
++        mask.set(cpu, true);
++        task.set_cpumask(mask);
++        axhal::console::write_bytes(
++            alloc::format!(
++                "[s31-net] eth0 {ip}/24 gw={gateway} cpu={cpu} irq={:?} rx_irq={}\r\n",
++                dev.irq,
++                eth::rx_irq_count()
++            )
++            .as_bytes(),
++        );
++        Some(Box::new(dev) as axdriver::AxNetDevice)
++    } else {
++        axhal::console::write_bytes(b"[s31-net] GMAC probe failed, loopback only\r\n");
++        None
++    };
++    axnet::init_network_with_device(nic, ip, gateway);
++    axtask::spawn_task(task);
++}
++
++fn network_task() {
++    loop {
++        axnet::poll_interfaces();
++        // ARP expiry, TCP retransmits and a missed IRQ all need a deadline.
++        eth::wait_rx(Duration::from_millis(10));
++    }
++}
+diff --git a/kernel/src/syscall/net/socket.rs b/kernel/src/syscall/net/socket.rs
+index 26a77fd..034df24 100644
+--- a/kernel/src/syscall/net/socket.rs
++++ b/kernel/src/syscall/net/socket.rs
+@@ -125,15 +125,14 @@ pub fn sys_accept4(
+         socket.set_nonblocking(true)?;
+     }
+ 
+-    let remote_addr = socket.local_addr()?;
+-    let fd = socket.add_to_fd_table(cloexec).map(|fd| fd as isize)?;
+-    debug!("sys_accept => fd: {fd}, addr: {remote_addr:?}");
+-
+     if !addr.is_null() {
+-        remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
++        socket
++            .peer_addr()?
++            .write_to_user(addr, addrlen.get_as_mut()?)?;
+     }
+-
+-    Ok(fd)
++    let fd = socket.add_to_fd_table(cloexec)?;
++    debug!("sys_accept => fd: {fd}");
++    Ok(fd as isize)
+ }
+ 
+ pub fn sys_shutdown(fd: i32, how: u32) -> AxResult<isize> {
+diff --git a/make/config.mk b/make/config.mk
+index 169ad95..963ba5e 100644
+--- a/make/config.mk
++++ b/make/config.mk
+@@ -6,6 +6,12 @@ config_args := \
+   -w 'platform="$(PLAT_NAME)"' \
+   -o "$(OUT_CONFIG)"
+ 
++# Leave PSRAM for process pages when HTTP, SSH and pthreads run together.
++# User tasks have a separate 128 KiB kernel stack for fork.
++ifeq ($(PLAT_NAME),esp32s31)
++  config_args += -w 'task-stack-size=65536'
++endif
++
+ ifneq ($(MEM),)
+   config_args += -w 'plat.phys-memory-size=$(shell ./strtosz.py $(MEM))'
+ else
+diff --git a/patches/axdriver/Cargo.toml b/patches/axdriver/Cargo.toml
+index fde2003..3eb7d05 100644
+--- a/patches/axdriver/Cargo.toml
++++ b/patches/axdriver/Cargo.toml
+@@ -76,6 +76,8 @@ ixgbe = [
+     "dep:axdma",
+ ]
+ net = ["dep:axdriver_net"]
++# Board code supplies its NIC at runtime while other device types stay static.
++external-net = ["net"]
+ ramdisk = [
+     "block",
+     "axdriver_block/ramdisk",
+diff --git a/patches/axdriver/src/dummy.rs b/patches/axdriver/src/dummy.rs
+index 53df937..ec7ce30 100644
+--- a/patches/axdriver/src/dummy.rs
++++ b/patches/axdriver/src/dummy.rs
+@@ -8,7 +8,11 @@ use cfg_if::cfg_if;
+ use super::prelude::*;
+ 
+ cfg_if! {
+-    if #[cfg(net_dev = "dummy")] {
++    if #[cfg(all(net_dev = "dummy", feature = "external-net"))] {
++        extern crate alloc;
++        /// NIC probed outside axdriver, e.g. after the board starts scheduling.
++        pub type AxNetDevice = alloc::boxed::Box<dyn NetDriverOps>;
++    } else if #[cfg(net_dev = "dummy")] {
+         use axdriver_net::{EthernetAddress, NetBuf, NetBufBox, NetBufPool, NetBufPtr};
+ 
+         pub struct DummyNetDev;
+diff --git a/patches/axdriver/src/prelude.rs b/patches/axdriver/src/prelude.rs
+index 02fea56..ec4ad3c 100644
+--- a/patches/axdriver/src/prelude.rs
++++ b/patches/axdriver/src/prelude.rs
+@@ -16,7 +16,7 @@ pub use {
+ #[cfg(feature = "net")]
+ pub use {
+     crate::structs::AxNetDevice,
+-    axdriver_net::{NetBufPtr, NetDriverOps},
++    axdriver_net::{EthernetAddress, NetBuf, NetBufPool, NetBufPtr, NetDriverOps},
+ };
+ #[cfg(feature = "vsock")]
+ pub use {
+diff --git a/patches/axnet-ng/src/consts.rs b/patches/axnet-ng/src/consts.rs
+index d229c5e..fc96978 100644
+--- a/patches/axnet-ng/src/consts.rs
++++ b/patches/axnet-ng/src/consts.rs
+@@ -17,7 +17,12 @@ pub const TCP_RX_BUF_LEN: usize = 64 * 1024;
+ pub const TCP_TX_BUF_LEN: usize = 64 * 1024;
+ pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
+ pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
+-pub const LISTEN_QUEUE_SIZE: usize = 512;
++// Each pending TCP handshake owns both socket buffers.
++pub const LISTEN_QUEUE_SIZE: usize = if cfg!(target_arch = "riscv32") {
++    8
++} else {
++    512
++};
+ 
+ pub const SOCKET_BUFFER_SIZE: usize = 64;
+ pub const ETHERNET_MAX_PENDING_PACKETS: usize = 32;
+diff --git a/patches/axnet-ng/src/device/ethernet.rs b/patches/axnet-ng/src/device/ethernet.rs
+index 359d186..67e7eb7 100644
+--- a/patches/axnet-ng/src/device/ethernet.rs
++++ b/patches/axnet-ng/src/device/ethernet.rs
+@@ -2,6 +2,7 @@ use alloc::{string::String, vec};
+ use core::task::Waker;
+ 
+ use axdriver::prelude::*;
++use axpoll::PollSet;
+ use axtask::future::register_irq_waker;
+ use hashbrown::HashMap;
+ use smoltcp::{
+@@ -28,6 +29,7 @@ struct Neighbor {
+ pub struct EthernetDevice {
+     name: String,
+     inner: AxNetDevice,
++    poll_waiters: PollSet,
+     neighbors: HashMap<IpAddress, Option<Neighbor>>,
+     ip: Ipv4Cidr,
+ 
+@@ -48,6 +50,7 @@ impl EthernetDevice {
+         Self {
+             name,
+             inner,
++            poll_waiters: PollSet::new(),
+             neighbors: HashMap::new(),
+             ip,
+ 
+@@ -106,7 +109,9 @@ impl EthernetDevice {
+         buffer: &mut PacketBuffer<()>,
+         timestamp: Instant,
+     ) -> bool {
+-        let frame = EthernetFrame::new_unchecked(frame);
++        let Ok(frame) = EthernetFrame::new_checked(frame) else {
++            return false;
++        };
+         let Ok(repr) = EthernetRepr::parse(&frame) else {
+             warn!("Dropping malformed Ethernet frame");
+             return false;
+@@ -121,10 +126,13 @@ impl EthernetDevice {
+ 
+         match repr.ethertype {
+             EthernetProtocol::Ipv4 => {
+-                buffer
+-                    .enqueue(frame.payload().len(), ())
+-                    .unwrap()
+-                    .copy_from_slice(frame.payload());
++                if frame.payload().is_empty() || frame.payload().len() > STANDARD_MTU {
++                    return false;
++                }
++                let Ok(packet) = buffer.enqueue(frame.payload().len(), ()) else {
++                    return false;
++                };
++                packet.copy_from_slice(frame.payload());
+                 return true;
+             }
+             EthernetProtocol::Arp => self.process_arp(frame.payload(), timestamp),
+@@ -177,8 +185,11 @@ impl EthernetDevice {
+         {
+             let is_unicast_mac =
+                 target_hardware_addr != EMPTY_MAC && !target_hardware_addr.is_broadcast();
+-            if is_unicast_mac && self.hardware_address() != target_hardware_addr {
+-                // Only process packet that are for us
++            // A request asks for our address and may carry a stale THA.
++            if operation == ArpOperation::Reply
++                && is_unicast_mac
++                && self.hardware_address() != target_hardware_addr
++            {
+                 return;
+             }
+ 
+@@ -281,6 +292,9 @@ impl Device for EthernetDevice {
+             let result = self.handle_frame(rx_buf.packet(), buffer, timestamp);
+             self.inner.recycle_rx_buffer(rx_buf).unwrap();
+             if result {
++                if self.inner.irq_num().is_none() {
++                    self.poll_waiters.wake();
++                }
+                 return true;
+             }
+         }
+@@ -336,6 +350,9 @@ impl Device for EthernetDevice {
+     fn register_waker(&self, waker: &Waker) {
+         if let Some(irq) = self.inner.irq_num() {
+             register_irq_waker(irq, waker);
++        } else {
++            // A polling worker can also drive NICs without interrupt support.
++            self.poll_waiters.register(waker);
+         }
+     }
+ }
+diff --git a/patches/axnet-ng/src/lib.rs b/patches/axnet-ng/src/lib.rs
+index 9947c4c..eee565a 100644
+--- a/patches/axnet-ng/src/lib.rs
++++ b/patches/axnet-ng/src/lib.rs
+@@ -69,6 +69,11 @@ fn get_service() -> axsync::MutexGuard<'static, Service> {
+ 
+ /// Initializes the network subsystem by NIC devices.
+ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
++    init_network_with_device(net_devs.take_one(), IP, GATEWAY);
++}
++
++/// Initialize loopback and an optional NIC with board-supplied IPv4 settings.
++pub fn init_network_with_device(device: Option<AxNetDevice>, ip: &str, gateway: &str) {
+     info!("Initialize network subsystem...");
+ 
+     let mut router = Router::new();
+@@ -82,11 +87,11 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
+         lo_ip.address().into(),
+     ));
+ 
+-    let eth0_ip = if let Some(dev) = net_devs.take_one() {
++    let eth0_ip = if let Some(dev) = device {
+         info!("  use NIC 0: {:?}", dev.device_name());
+ 
+         let eth0_address = EthernetAddress(dev.mac_address().0);
+-        let eth0_ip = Ipv4Cidr::new(IP.parse().expect("Invalid IPv4 address"), IP_PREFIX);
++        let eth0_ip = Ipv4Cidr::new(ip.parse().expect("Invalid IPv4 address"), IP_PREFIX);
+ 
+         let eth0_dev = router.add_device(Box::new(EthernetDevice::new(
+             "eth0".to_owned(),
+@@ -94,9 +99,16 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
+             eth0_ip,
+         )));
+ 
++        // ARP for the peer itself on the local subnet, even without a router.
++        router.add_rule(Rule::new(
++            eth0_ip.into(),
++            None,
++            eth0_dev,
++            eth0_ip.address().into(),
++        ));
+         router.add_rule(Rule::new(
+             Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0).into(),
+-            Some(GATEWAY.parse().expect("Invalid gateway address")),
++            Some(gateway.parse().expect("Invalid gateway address")),
+             eth0_dev,
+             eth0_ip.address().into(),
+         ));
+diff --git a/patches/axnet-ng/src/listen_table.rs b/patches/axnet-ng/src/listen_table.rs
+index 68f18d7..932fdf4 100644
+--- a/patches/axnet-ng/src/listen_table.rs
++++ b/patches/axnet-ng/src/listen_table.rs
+@@ -1,126 +1,93 @@
+-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec};
+-use core::ops::DerefMut;
++use alloc::collections::{BTreeMap, VecDeque};
+ 
+ use axerrno::{AxError, AxResult};
+ use axsync::Mutex;
+ use smoltcp::{
+     iface::{SocketHandle, SocketSet},
+-    socket::tcp::{self, SocketBuffer, State},
++    socket::tcp::{self, State},
+     wire::{IpEndpoint, IpListenEndpoint},
+ };
+ 
+-use crate::{
+-    SOCKET_SET,
+-    consts::{LISTEN_QUEUE_SIZE, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
+-};
+-
+-const PORT_NUM: usize = 65536;
++use crate::{SOCKET_SET, consts::LISTEN_QUEUE_SIZE, tcp::new_tcp_socket};
+ 
+-struct ListenTableEntryInner {
++struct Listener {
+     listen_endpoint: IpListenEndpoint,
+     syn_queue: VecDeque<SocketHandle>,
+ }
+ 
+-impl ListenTableEntryInner {
++impl Listener {
+     pub fn new(listen_endpoint: IpListenEndpoint) -> Self {
+         Self {
+             listen_endpoint,
+-            syn_queue: VecDeque::with_capacity(LISTEN_QUEUE_SIZE),
+-        }
+-    }
+-}
+-
+-impl Drop for ListenTableEntryInner {
+-    fn drop(&mut self) {
+-        for &handle in &self.syn_queue {
+-            SOCKET_SET.remove(handle);
++            syn_queue: VecDeque::new(),
+         }
+     }
+ }
+ 
+-type ListenTableEntry = Arc<Mutex<Option<Box<ListenTableEntryInner>>>>;
+-
++// Only allocate listeners for bound ports. Packet processing enters this
++// table with the socket set locked, so accept must follow the same order.
+ pub struct ListenTable {
+-    tcp: Box<[ListenTableEntry]>,
++    tcp: Mutex<BTreeMap<u16, Listener>>,
+ }
+ 
+ impl ListenTable {
+     pub fn new() -> Self {
+-        let tcp = unsafe {
+-            let mut buf = Box::new_uninit_slice(PORT_NUM);
+-            for i in 0..PORT_NUM {
+-                buf[i].write(Arc::default());
+-            }
+-            buf.assume_init()
+-        };
+-        Self { tcp }
++        Self {
++            tcp: Mutex::new(BTreeMap::new()),
++        }
+     }
+ 
+     pub fn can_listen(&self, port: u16) -> bool {
+-        self.tcp[port as usize].lock().is_none()
++        !self.tcp.lock().contains_key(&port)
+     }
+ 
+     pub fn listen(&self, listen_endpoint: IpListenEndpoint) -> AxResult {
+         let port = listen_endpoint.port;
+-        assert_ne!(port, 0);
+-        let mut entry = self.tcp[port as usize].lock();
+-        if entry.is_none() {
+-            *entry = Some(Box::new(ListenTableEntryInner::new(listen_endpoint)));
+-            Ok(())
+-        } else {
+-            warn!("socket already listening on port {port}");
+-            Err(AxError::AddrInUse)
++        if port == 0 {
++            return Err(AxError::InvalidInput);
++        }
++        let mut table = self.tcp.lock();
++        if table.contains_key(&port) {
++            return Err(AxError::AddrInUse);
+         }
++        table.insert(port, Listener::new(listen_endpoint));
++        Ok(())
+     }
+ 
+     pub fn unlisten(&self, port: u16) {
+-        debug!("TCP socket unlisten on {}", port);
+-        *self.tcp[port as usize].lock() = None;
+-    }
+-
+-    fn listen_entry(&self, port: u16) -> Arc<Mutex<Option<Box<ListenTableEntryInner>>>> {
+-        self.tcp[port as usize].clone()
++        let listener = self.tcp.lock().remove(&port);
++        if let Some(listener) = listener {
++            for handle in listener.syn_queue {
++                SOCKET_SET.remove(handle);
++            }
++        }
+     }
+ 
+     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
+-        if let Some(entry) = self.listen_entry(port).lock().as_ref() {
+-            Ok(entry.syn_queue.iter().any(|&handle| is_connected(handle)))
+-        } else {
+-            warn!("accept before listen");
+-            Err(AxError::InvalidInput)
+-        }
++        let sockets = SOCKET_SET.inner.lock();
++        let table = self.tcp.lock();
++        let entry = table.get(&port).ok_or(AxError::InvalidInput)?;
++        Ok(entry
++            .syn_queue
++            .iter()
++            .any(|&handle| is_ready(&sockets, handle)))
+     }
+ 
+     pub fn accept(&self, port: u16) -> AxResult<SocketHandle> {
+-        let entry = self.listen_entry(port);
+-        let mut table = entry.lock();
+-        let Some(entry) = table.deref_mut() else {
+-            warn!("accept before listen");
+-            return Err(AxError::InvalidInput);
+-        };
+-
+-        let syn_queue: &mut VecDeque<SocketHandle> = &mut entry.syn_queue;
+-        let idx = syn_queue
++        let mut sockets = SOCKET_SET.inner.lock();
++        let mut table = self.tcp.lock();
++        let entry = table.get_mut(&port).ok_or(AxError::InvalidInput)?;
++        let index = entry
++            .syn_queue
+             .iter()
+-            .enumerate()
+-            .find_map(|(idx, &handle)| is_connected(handle).then_some(idx))
+-            .ok_or(AxError::WouldBlock)?; // wait for connection
+-        if idx > 0 {
+-            warn!(
+-                "slow SYN queue enumeration: index = {}, len = {}!",
+-                idx,
+-                syn_queue.len()
+-            );
+-        }
+-        let handle = syn_queue.swap_remove_front(idx).unwrap();
+-        // If the connection is reset, return ConnectionReset error
+-        // Otherwise, return the handle and the address tuple
+-        if is_closed(handle) {
+-            warn!("accept failed: connection reset");
+-            Err(AxError::ConnectionReset)
+-        } else {
+-            Ok(handle)
++            .position(|&handle| is_ready(&sockets, handle))
++            .ok_or(AxError::WouldBlock)?;
++        let handle = entry.syn_queue.remove(index).unwrap();
++        if sockets.get::<tcp::Socket>(handle).state() == State::Closed {
++            sockets.remove(handle);
++            return Err(AxError::ConnectionReset);
+         }
++        Ok(handle)
+     }
+ 
+     pub fn incoming_tcp_packet(
+@@ -129,22 +96,29 @@ impl ListenTable {
+         dst: IpEndpoint,
+         sockets: &mut SocketSet<'_>,
+     ) {
+-        if let Some(entry) = self.listen_entry(dst.port).lock().deref_mut() {
+-            // TODO(mivik): accept address check
++        if let Some(entry) = self.tcp.lock().get_mut(&dst.port) {
++            if entry
++                .listen_endpoint
++                .addr
++                .is_some_and(|addr| addr != dst.addr)
++            {
++                return;
++            }
++            // A retransmitted SYN belongs to the existing handshake.
++            if entry.syn_queue.iter().any(|&handle| {
++                let socket = sockets.get::<tcp::Socket>(handle);
++                socket.state() == State::Listen || socket.remote_endpoint() == Some(src)
++            }) {
++                return;
++            }
+             if entry.syn_queue.len() >= LISTEN_QUEUE_SIZE {
+                 // SYN queue is full, drop the packet
+                 warn!("SYN queue overflow!");
+                 return;
+             }
+ 
+-            let mut socket = smoltcp::socket::tcp::Socket::new(
+-                SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
+-                SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
+-            );
+-            if let Err(err) = socket.listen(IpListenEndpoint {
+-                addr: None,
+-                port: dst.port,
+-            }) {
++            let mut socket = new_tcp_socket();
++            if let Err(err) = socket.listen(entry.listen_endpoint) {
+                 warn!("Failed to listen on {}: {:?}", entry.listen_endpoint, err);
+                 return;
+             }
+@@ -158,13 +132,9 @@ impl ListenTable {
+     }
+ }
+ 
+-fn is_connected(handle: SocketHandle) -> bool {
+-    SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| {
+-        !matches!(socket.state(), State::Listen | State::SynReceived)
+-    })
+-}
+-
+-fn is_closed(handle: SocketHandle) -> bool {
+-    SOCKET_SET
+-        .with_socket::<tcp::Socket, _, _>(handle, |socket| matches!(socket.state(), State::Closed))
++fn is_ready(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {
++    !matches!(
++        sockets.get::<tcp::Socket>(handle).state(),
++        State::Listen | State::SynReceived
++    )
+ }
+diff --git a/patches/axnet-ng/src/router.rs b/patches/axnet-ng/src/router.rs
+index a6e2f15..e21ab5c 100644
+--- a/patches/axnet-ng/src/router.rs
++++ b/patches/axnet-ng/src/router.rs
+@@ -165,9 +165,14 @@ impl smoltcp::phy::TxToken for TxToken<'_> {
+ }
+ 
+ fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
+-    let (protocol, src_addr, dst_addr, payload) = match IpVersion::of_packet(buf).unwrap() {
++    let Ok(version) = IpVersion::of_packet(buf) else {
++        return;
++    };
++    let (protocol, src_addr, dst_addr, payload) = match version {
+         IpVersion::Ipv4 => {
+-            let packet = Ipv4Packet::new_unchecked(buf);
++            let Ok(packet) = Ipv4Packet::new_checked(buf) else {
++                return;
++            };
+             (
+                 packet.next_header(),
+                 IpAddress::Ipv4(packet.src_addr()),
+@@ -176,7 +181,9 @@ fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
+             )
+         }
+         IpVersion::Ipv6 => {
+-            let packet = Ipv6Packet::new_unchecked(buf);
++            let Ok(packet) = Ipv6Packet::new_checked(buf) else {
++                return;
++            };
+             (
+                 packet.next_header(),
+                 IpAddress::Ipv6(packet.src_addr()),
+@@ -186,7 +193,9 @@ fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
+         }
+     };
+     if protocol == IpProtocol::Tcp {
+-        let tcp_packet = TcpPacket::new_unchecked(payload);
++        let Ok(tcp_packet) = TcpPacket::new_checked(payload) else {
++            return;
++        };
+         let src_addr = (src_addr, tcp_packet.src_port()).into();
+         let dst_addr = (dst_addr, tcp_packet.dst_port()).into();
+         let is_first = tcp_packet.syn() && !tcp_packet.ack();
+diff --git a/patches/axnet-ng/src/tcp.rs b/patches/axnet-ng/src/tcp.rs
+index 9b8e188..d9d1613 100644
+--- a/patches/axnet-ng/src/tcp.rs
++++ b/patches/axnet-ng/src/tcp.rs
+@@ -69,12 +69,18 @@ impl TcpSocket {
+             rx_closed: AtomicBool::new(false),
+             poll_rx_closed: PollSet::new(),
+         };
+-        result.with_smol_socket(|socket| {
+-            result
+-                .general
+-                .set_device_mask(get_service().device_mask_for(&socket.get_bound_endpoint()));
++        // smoltcp keeps the listen address and the connected tuple separate.
++        // A wildcard listener's accepted socket needs the actual local IP/port.
++        let endpoint = result.with_smol_socket(|socket| {
++            if let Some(local) = socket.local_endpoint() {
++                socket.set_bound_endpoint(local.into());
++            }
++            socket.get_bound_endpoint()
+         });
+         result
++            .general
++            .set_device_mask(get_service().device_mask_for(&endpoint));
++        result
+     }
+ }
+ 
+@@ -143,14 +149,14 @@ impl TcpSocket {
+     }
+ 
+     fn poll_listener(&self) -> IoEvents {
+-        let mut events = IoEvents::empty();
+-        events.set(
+-            IoEvents::IN,
+-            LISTEN_TABLE
+-                .can_accept(self.bound_endpoint().unwrap().port)
+-                .unwrap(),
+-        );
+-        events
++        match self
++            .bound_endpoint()
++            .and_then(|addr| LISTEN_TABLE.can_accept(addr.port))
++        {
++            Ok(true) => IoEvents::IN,
++            Ok(false) => IoEvents::empty(),
++            Err(_) => IoEvents::HUP, // The listener was closed during poll.
++        }
+     }
+ }
+ 
+@@ -225,7 +231,7 @@ impl SocketOps for TcpSocket {
+                     SOCKET_SET.bind_check(local_addr.ip().into(), local_addr.port())?;
+                 }
+ 
+-                self.with_smol_socket(|socket| {
++                let endpoint = self.with_smol_socket(|socket| {
+                     if socket.get_bound_endpoint().port != 0 {
+                         return Err(AxError::InvalidInput);
+                     }
+@@ -238,10 +244,10 @@ impl SocketOps for TcpSocket {
+                         port: local_addr.port(),
+                     };
+                     socket.set_bound_endpoint(endpoint);
+-                    self.general
+-                        .set_device_mask(get_service().device_mask_for(&endpoint));
+-                    Ok(())
++                    Ok(endpoint)
+                 })?;
++                self.general
++                    .set_device_mask(get_service().device_mask_for(&endpoint));
+                 debug!("TCP socket {}: binding to {}", self.handle, local_addr);
+                 Ok(())
+             })
+@@ -277,16 +283,14 @@ impl SocketOps for TcpSocket {
+                     bound_endpoint, remote_endpoint
+                 );
+ 
++                // Match poll_interfaces: service before the socket set.
++                let mut service = get_service();
+                 self.with_smol_socket(|socket| {
+                     socket.set_bound_endpoint(bound_endpoint);
+                     self.general
+-                        .set_device_mask(get_service().device_mask_for(&bound_endpoint));
++                        .set_device_mask(service.device_mask_for(&bound_endpoint));
+                     socket
+-                        .connect(
+-                            get_service().iface.context(),
+-                            remote_endpoint,
+-                            bound_endpoint,
+-                        )
++                        .connect(service.iface.context(), remote_endpoint, bound_endpoint)
+                         .map_err(|e| match e {
+                             smol::ConnectError::InvalidState => {
+                                 ax_err_type!(AlreadyConnected)
+@@ -341,9 +345,9 @@ impl SocketOps for TcpSocket {
+             LISTEN_TABLE.accept(bound_port).map(|handle| {
+                 let socket = TcpSocket::new_connected(handle);
+                 debug!(
+-                    "accepted connection from {}, {}",
++                    "accepted connection from {}, {:?}",
+                     handle,
+-                    socket.with_smol_socket(|socket| socket.remote_endpoint().unwrap())
++                    socket.with_smol_socket(|socket| socket.remote_endpoint())
+                 );
+                 Socket::Tcp(socket)
+             })
+diff --git a/patches/axplat-esp32s31/axconfig.toml b/patches/axplat-esp32s31/axconfig.toml
+index 3b2c369..b6074dc 100755
+--- a/patches/axplat-esp32s31/axconfig.toml
++++ b/patches/axplat-esp32s31/axconfig.toml
+@@ -9,9 +9,9 @@ package = "axplat-esp32s31"                     # str
+ # Platform configs
+ #
+ [plat]
+-# The loader starts StarryOS on hart 1 only; hart 0 stays with the radio
+-# firmware. SMP is a later stage.
+-max-cpu-num = 1                     # uint
++# The SMP loader starts hart 1 (logical CPU 0) and hands hart 0 over as
++# logical CPU 1 through OpenSBI's HSM extension.
++max-cpu-num = 2                     # uint
+ # The Linux payload is copied by the stock loader to PSRAM 0x5000_0000.
+ # Usable memory ends where the loader's firmware heap begins (0x50E8_0000).
+ phys-memory-base = 0x5000_0000      # uint
+@@ -35,20 +35,29 @@ boot-stack-size = 0x8000            # uint
+ # matrix block of hart 1 at 0x2058_5800, and UART0.
+ mmio-ranges = [
+     [0x10a0_0000, 0x2_0000],        # S-mode CLIC window
++    [0x2035_0000, 0x4000],          # EMAC MAC + MDIO
++    [0x2035_9000, 0x1000],          # CNNT sys (EMAC clock/reset)
+     [0x2038_a000, 0x1000],          # UART0
+     [0x2058_2000, 0x2000],          # IO MUX + GPIO
+     [0x2058_5000, 0x1000],          # interrupt matrix (both harts)
++    [0x2058_6000, 0x1000],          # HP SYS: CPU-to-CPU interrupt register
++    [0x2058_7000, 0x1000],          # HP SYS CLKRST (EMAC bus clock)
++    [0x2058_8000, 0x1000],          # CNNT pad-group select (GMAC / SD host)
++    [0x2070_1000, 0x1000],          # LP_AONCLKRST (MPLL, EMAC TX clock source)
++    [0x2f04_0000, 0xe000],          # internal-SRAM DMA pool (uncached)
+ ]                                   # [(uint, uint)]
+ # No PCI, no virtio, no RTC on this board.
+ timer-frequency = 320_000_000       # uint
+ # In CLIC mode the local timer interrupt is input 5 of the S-mode CLIC.
+ timer-irq = "0x8000_0005"           # uint
+-# SBI IPIs use CLIC input 1 (unused in the single-hart stage).
+-ipi-irq = "0x8000_0001"             # uint
++# The kernel IPI uses CLIC input 16: input 1 does not arbitrate on this chip.
++ipi-irq = "0x8000_0010"             # uint
+ 
+ # UART0, NS16550-compatible register layout of the ESP32-S3 style UART.
+ uart-paddr = 0x2038_a000            # uint
+ uart-irq = 32                       # uint
++# GMAC SBD interrupt, matrix source 98, active high.
++emac-irq = 36                       # uint
+ 
+ # Embedded ext4 rootfs. The deployment payload pads the kernel to 2 MiB and
+ # appends the image here. The kernel's BSS currently ends around 0x5018_b000,
+diff --git a/patches/axplat-esp32s31/src/boot.rs b/patches/axplat-esp32s31/src/boot.rs
+index 9e3630f..83112f8 100755
+--- a/patches/axplat-esp32s31/src/boot.rs
++++ b/patches/axplat-esp32s31/src/boot.rs
+@@ -115,9 +115,27 @@ unsafe extern "C" fn _start() -> ! {
+ }
+ 
+ /// The earliest entry point for secondary CPUs.
++///
++/// OpenSBI's HSM start delivers `a0 = hartid` and `a1 = opaque`, which the
++/// platform passes as the physical stack top.  The kernel's logical CPU IDs
++/// are the reverse of the hart IDs: hart 1 is CPU 0 (the boot hart of the
++/// loader), hart 0 is CPU 1.
+ #[cfg(feature = "smp")]
+ #[unsafe(naked)]
+ pub(crate) unsafe extern "C" fn _start_secondary() -> ! {
+-    // Secondary harts are not brought up in the single-hart stage.
+-    core::arch::naked_asm!("j .")
++    core::arch::naked_asm!("
++        mv      s0, a0                  // hartid
++        mv      sp, a1                  // stack top (physical, identity mapped)
++
++        call    {init_mmu}              // enable the MMU with the boot table
++
++        li      t0, 1
++        sub     a0, t0, s0              // cpu_id = 1 - hartid
++        li      a1, 0
++        la      a2, {entry}
++        jalr    a2                      // call_secondary_main(cpu_id)
++        j       .",
++        init_mmu = sym init_mmu,
++        entry = sym axplat::call_secondary_main,
++    )
+ }
+diff --git a/patches/axplat-esp32s31/src/irq.rs b/patches/axplat-esp32s31/src/irq.rs
+index 0dc6f2c..7a11c0e 100755
+--- a/patches/axplat-esp32s31/src/irq.rs
++++ b/patches/axplat-esp32s31/src/irq.rs
+@@ -1,13 +1,9 @@
+-use core::{
+-    num::NonZeroU32,
+-    sync::atomic::{AtomicPtr, Ordering},
+-};
++use core::sync::atomic::{AtomicPtr, Ordering};
+ 
+ use axplat::irq::{HandlerTable, IpiTarget, IrqHandler, IrqIf};
+ use axplat::mem::{pa, phys_to_virt};
+-use sbi_rt::HartMask;
+ 
+-use crate::config::devices::UART_IRQ;
++use crate::config::devices::{EMAC_IRQ, UART_IRQ};
+ 
+ /// `Interrupt` bit in `scause`.
+ ///
+@@ -16,9 +12,16 @@ use crate::config::devices::UART_IRQ;
+ /// `INT_BIT | clic_id`.
+ pub(super) const INTC_IRQ_BASE: usize = 1 << (usize::BITS - 1);
+ 
+-/// S-mode software interrupt (SBI IPI) is CLIC input 1.
+-#[allow(unused)]
+-pub(super) const S_SOFT: usize = INTC_IRQ_BASE + 1;
++/// S-mode software interrupt: CLIC input 1 does not arbitrate on this
++/// revision, so the kernel IPI uses external input 16 as Linux does.
++const IPI_CLIC_ID: usize = 16;
++
++// HP_SYS slots 0 and 1 deliver IPIs to physical hart 0 and 1 respectively.
++// Slot 2 is a level interrupt routed only to the secondary (hart 0).
++const CPU_FROM_CPU_SOURCE: usize = 65;
++const CPU_FROM_CPU_REG: usize = 0x2058_6010;
++const TICK_SLOT: usize = 2;
++const TICK_CLIC_ID: usize = 17;
+ 
+ /// S-mode timer interrupt is CLIC input 5.
+ pub(super) const S_TIMER: usize = INTC_IRQ_BASE + 5;
+@@ -40,12 +43,15 @@ const CLIC_ATTR_MODE_S: u8 = 0x40;
+ const CLIC_ATTR_TRIG_LEVEL: u8 = 0x00;
+ const CLIC_CTL_MAX: u8 = 0xe0;
+ 
+-/// Interrupt matrix block of hart 1 (the seed hart), at `0x2058_5000 + 0x800`.
+-const INTMATRIX_PADDR: usize = 0x2058_5800;
++/// Interrupt matrix blocks, one per hart, `0x800` apart: hart 1 is at
++/// `0x2058_5800`, hart 0 at `0x2058_5000`.
++const INTMATRIX_PADDR: usize = 0x2058_5000;
+ const INTMATRIX_MAP_MASK: u32 = 0x3f;
+ const INTMATRIX_PASS_LEVEL: u32 = 0x300;
+ /// UART0 source in the interrupt matrix (CLIC ID 32).
+ const UART_INTMATRIX_SOURCE: usize = 9;
++/// ETS_SBD_INTR_SOURCE, routed as a high-level input in esp32s31.dtsi.
++const EMAC_INTMATRIX_SOURCE: usize = 98;
+ 
+ static TIMER_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+ 
+@@ -54,14 +60,16 @@ static IPI_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+ static IRQ_HANDLER_TABLE: HandlerTable<CLIC_NR_IRQS> = HandlerTable::new();
+ 
+ #[inline]
+-fn clic_base() -> usize {
+-    phys_to_virt(pa!(CLIC_PADDR)).as_usize() + CLIC_CTRL_OFFSET
++fn hartid() -> usize {
++    // Only two harts: the loader starts hart 1 as CPU 0, OpenSBI adds hart 0
++    // as CPU 1.
++    1 - axplat::percpu::this_cpu_id()
+ }
+ 
+-fn clic_readb(id: usize, byte_off: usize) -> u8 {
+-    unsafe {
+-        core::ptr::read_volatile((clic_base() + id * CLIC_INT_STRIDE + byte_off) as *const u8)
+-    }
++#[inline]
++fn clic_base() -> usize {
++    // The low window is local on both harts. +0x10000 is the peer.
++    phys_to_virt(pa!(CLIC_PADDR)).as_usize() + CLIC_CTRL_OFFSET
+ }
+ 
+ fn clic_writeb(id: usize, byte_off: usize, value: u8) {
+@@ -73,46 +81,71 @@ fn clic_writeb(id: usize, byte_off: usize, value: u8) {
+     }
+ }
+ 
+-fn route_uart_interrupt() {
+-    let reg = phys_to_virt(pa!(INTMATRIX_PADDR + UART_INTMATRIX_SOURCE * 4)).as_usize();
++fn route_source(source: usize, id: usize) {
++    let addr = INTMATRIX_PADDR + hartid() * 0x800 + source * 4;
++    let reg = phys_to_virt(pa!(addr)).as_usize() as *mut u32;
+     unsafe {
+-        let value = core::ptr::read_volatile(reg as *const u32);
++        let value = core::ptr::read_volatile(reg);
+         let value = (value & !(INTMATRIX_MAP_MASK | INTMATRIX_PASS_LEVEL))
+-            | (UART_IRQ as u32 & INTMATRIX_MAP_MASK)
++            | (id as u32 & INTMATRIX_MAP_MASK)
+             | 0x100;
+-        core::ptr::write_volatile(reg as *mut u32, value);
++        core::ptr::write_volatile(reg, value);
+     }
+ }
+ 
++fn set_cpu_interrupt(slot: usize, pending: bool) {
++    let addr = CPU_FROM_CPU_REG + slot * 4;
++    let reg = phys_to_virt(pa!(addr)).as_usize() as *mut u32;
++    // A release store to shared RAM alone does not order the HP_SYS MMIO
++    // doorbell. Publish work before sending, and acknowledge before draining.
++    unsafe {
++        if pending {
++            core::arch::asm!("fence iorw, iorw", options(nostack));
++        }
++        core::ptr::write_volatile(reg, pending as u32);
++        if !pending {
++            core::arch::asm!("fence iorw, iorw", options(nostack));
++        }
++    }
++}
++
++fn enable_cpu_interrupt(slot: usize, id: usize) {
++    set_cpu_interrupt(slot, false);
++    route_source(CPU_FROM_CPU_SOURCE + slot, id);
++    clic_writeb(id, CLIC_INT_IE, 1);
++}
++
+ pub(super) fn init_percpu() {
+     // In CLIC mode the local causes are gated by CLICINTIE, not by sie.
+     unsafe {
+         core::arch::asm!("csrw 0x147, zero"); // sintthresh = 0
+     }
+ 
+-    // Mask every local input except the S-mode software (1) and timer (5)
+-    // inputs that OpenSBI set up. An unused local input (ID 12 on this chip)
+-    // can otherwise stay pending and cause an interrupt storm.
++    // Leave input 5 as OpenSBI configured it (enabled on the boot hart).
++    // An unused local input (ID 12) can otherwise stay pending.
+     for id in 0..EXT_IRQ_BASE {
+-        if id != 1 && id != 5 {
++        if id != 5 {
+             clic_writeb(id, CLIC_INT_IE, 0);
+         }
+     }
+ 
+-    // Configure the external inputs: S-mode, level triggered, max priority,
+-    // disabled until a driver asks for them.
++    // OpenSBI delegates the external inputs to S-mode on each hart.
+     for id in EXT_IRQ_BASE..CLIC_NR_IRQS {
+-        clic_writeb(id, CLIC_INT_IP, 0);
+         clic_writeb(id, CLIC_INT_IE, 0);
+-        clic_writeb(
+-            id,
+-            CLIC_INT_ATTR,
+-            CLIC_ATTR_MODE_S | CLIC_ATTR_TRIG_LEVEL,
+-        );
++        clic_writeb(id, CLIC_INT_IP, 0);
++        clic_writeb(id, CLIC_INT_ATTR, CLIC_ATTR_MODE_S | CLIC_ATTR_TRIG_LEVEL);
+         clic_writeb(id, CLIC_INT_CTL, CLIC_CTL_MAX);
+     }
+ 
+-    route_uart_interrupt();
++    enable_cpu_interrupt(hartid(), IPI_CLIC_ID);
++    if axplat::percpu::this_cpu_id() == 0 {
++        // The first TTY waiter may run on CPU 1. Arm the boot CPU's local
++        // input now, since the UART matrix route exists only on this CPU.
++        route_source(UART_INTMATRIX_SOURCE, UART_IRQ);
++        clic_writeb(UART_IRQ, CLIC_INT_IE, 1);
++    } else {
++        enable_cpu_interrupt(TICK_SLOT, TICK_CLIC_ID);
++    }
+ }
+ 
+ struct IrqIfImpl;
+@@ -122,8 +155,12 @@ impl IrqIf for IrqIfImpl {
+     /// Enables or disables the given IRQ.
+     fn set_enable(irq: usize, enabled: bool) {
+         let code = irq & 0xfff;
+-        if code == 5 || code == 1 {
+-            // The local timer / software inputs are controlled by OpenSBI.
++        if code == UART_IRQ && axplat::percpu::this_cpu_id() != 0 {
++            // The shared IRQ hook wakes TTY readers on either CPU.
++            return;
++        }
++        if matches!(code, 5 | IPI_CLIC_ID | TICK_CLIC_ID) {
++            // The local timer / IPI inputs are controlled by the platform.
+             return;
+         }
+         if !(EXT_IRQ_BASE..CLIC_NR_IRQS).contains(&code) {
+@@ -141,6 +178,7 @@ impl IrqIf for IrqIfImpl {
+     fn register(irq: usize, handler: IrqHandler) -> bool {
+         let code = irq & 0xfff;
+         match code {
++            TICK_CLIC_ID => false,
+             5 => TIMER_HANDLER
+                 .compare_exchange(
+                     core::ptr::null_mut(),
+@@ -149,7 +187,7 @@ impl IrqIf for IrqIfImpl {
+                     Ordering::Acquire,
+                 )
+                 .is_ok(),
+-            1 => IPI_HANDLER
++            IPI_CLIC_ID => IPI_HANDLER
+                 .compare_exchange(
+                     core::ptr::null_mut(),
+                     handler as *mut _,
+@@ -159,6 +197,11 @@ impl IrqIf for IrqIfImpl {
+                 .is_ok(),
+             EXT_IRQ_BASE..CLIC_NR_IRQS => {
+                 if IRQ_HANDLER_TABLE.register_handler(code, handler) {
++                    // Route to the same hart whose local CLIC is enabled below.
++                    // The network init task can resume on either CPU after MDIO.
++                    if code == EMAC_IRQ {
++                        route_source(EMAC_INTMATRIX_SOURCE, code);
++                    }
+                     Self::set_enable(code, true);
+                     true
+                 } else {
+@@ -180,12 +223,13 @@ impl IrqIf for IrqIfImpl {
+     fn unregister(irq: usize) -> Option<IrqHandler> {
+         let code = irq & 0xfff;
+         match code {
++            TICK_CLIC_ID => None,
+             5 => {
+                 let handler = TIMER_HANDLER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                 (!handler.is_null())
+                     .then(|| unsafe { core::mem::transmute::<*mut (), IrqHandler>(handler) })
+             }
+-            1 => {
++            IPI_CLIC_ID => {
+                 let handler = IPI_HANDLER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                 (!handler.is_null())
+                     .then(|| unsafe { core::mem::transmute::<*mut (), IrqHandler>(handler) })
+@@ -205,17 +249,22 @@ impl IrqIf for IrqIfImpl {
+     fn handle(irq: usize) -> Option<usize> {
+         let code = irq & 0xfff;
+         match code {
+-            5 => {
+-                trace!("IRQ: timer");
++            5 | TICK_CLIC_ID => {
++                // axtask expires only the current CPU's timers. The boot
++                // hart owns mtimecmp, so fan its periodic tick out to CPU 1.
++                if code == TICK_CLIC_ID {
++                    set_cpu_interrupt(TICK_SLOT, false);
++                } else if crate::config::plat::MAX_CPU_NUM > 1 {
++                    set_cpu_interrupt(TICK_SLOT, true);
++                }
+                 let handler = TIMER_HANDLER.load(Ordering::Acquire);
+                 if !handler.is_null() {
+                     unsafe { core::mem::transmute::<*mut (), IrqHandler>(handler)() };
+                 }
+-                Some(irq)
++                Some(S_TIMER)
+             }
+-            1 => {
+-                trace!("IRQ: IPI");
+-                clic_writeb(1, CLIC_INT_IP, 0);
++            IPI_CLIC_ID => {
++                set_cpu_interrupt(hartid(), false);
+                 let handler = IPI_HANDLER.load(Ordering::Acquire);
+                 if !handler.is_null() {
+                     unsafe { core::mem::transmute::<*mut (), IrqHandler>(handler)() };
+@@ -239,25 +288,14 @@ impl IrqIf for IrqIfImpl {
+         }
+     }
+ 
+-    /// Sends an inter-processor interrupt (IPI) to the specified target CPU or all CPUs.
+     fn send_ipi(_irq_num: usize, target: IpiTarget) {
+-        match target {
+-            IpiTarget::Current { cpu_id } | IpiTarget::Other { cpu_id } => {
+-                let res = sbi_rt::send_ipi(HartMask::from_mask_base(1 << cpu_id, 0));
+-                if res.is_err() {
+-                    warn!("send_ipi failed: {res:?}");
+-                }
+-            }
+-            IpiTarget::AllExceptCurrent { cpu_id, cpu_num } => {
+-                for i in 0..cpu_num {
+-                    if i != cpu_id {
+-                        let res = sbi_rt::send_ipi(HartMask::from_mask_base(1 << i, 0));
+-                        if res.is_err() {
+-                            warn!("send_ipi_all_others failed: {res:?}");
+-                        }
+-                    }
+-                }
+-            }
++        let cpu = match target {
++            IpiTarget::Current { cpu_id } | IpiTarget::Other { cpu_id } => cpu_id,
++            IpiTarget::AllExceptCurrent { cpu_id, cpu_num } if cpu_num == 2 => 1 - cpu_id,
++            IpiTarget::AllExceptCurrent { .. } => return,
++        };
++        if cpu < crate::config::plat::MAX_CPU_NUM {
++            set_cpu_interrupt(1 - cpu, true);
+         }
+     }
+ }
+diff --git a/patches/axplat-esp32s31/src/power.rs b/patches/axplat-esp32s31/src/power.rs
+index 935c833..873d6d0 100755
+--- a/patches/axplat-esp32s31/src/power.rs
++++ b/patches/axplat-esp32s31/src/power.rs
+@@ -6,9 +6,19 @@ struct PowerImpl;
+ impl PowerIf for PowerImpl {
+     /// Bootstraps the given CPU core with the given initial stack (in physical
+     /// address).
++    ///
++    /// The kernel's logical CPU IDs are the reverse of the hart IDs: hart 1 is
++    /// CPU 0 (started by the loader), hart 0 is CPU 1 (started through the HSM
++    /// extension of OpenSBI).
+     #[cfg(feature = "smp")]
+-    fn cpu_boot(_cpu_id: usize, _stack_top_paddr: usize) {
+-        warn!("secondary harts are not supported on esp32s31 yet");
++    fn cpu_boot(cpu_id: usize, stack_top_paddr: usize) {
++        use axplat::mem::{va, virt_to_phys};
++        let hartid = if cpu_id == 0 { 1 } else { 0 };
++        let entry = virt_to_phys(va!(crate::boot::_start_secondary as *const () as usize));
++        let ret = sbi_rt::hart_start(hartid, entry.as_usize(), stack_top_paddr);
++        if ret.is_err() {
++            error!("hart_start(hart {hartid}) failed: {ret:?}");
++        }
+     }
+ 
+     /// Shutdown the whole system.
+diff --git a/patches/axplat-esp32s31/src/time.rs b/patches/axplat-esp32s31/src/time.rs
+index 53edf5f..e1f6172 100755
+--- a/patches/axplat-esp32s31/src/time.rs
++++ b/patches/axplat-esp32s31/src/time.rs
+@@ -2,14 +2,17 @@ use riscv::register::time;
+ 
+ use axplat::time::TimeIf;
+ 
+-/// PSRAM/mtimer clock: 320 MHz. 1 tick = 25/8 ns.
+-const TICKS_PER_SEC: u64 = crate::config::devices::TIMER_FREQUENCY as u64;
++// At 320 MHz, eight ticks are exactly 25 ns. Avoid multiplying uptime
++// by 1e9, which would wrap after about 57.6 seconds.
++const _: () = assert!(crate::config::devices::TIMER_FREQUENCY == 320_000_000);
+ 
+ pub(super) fn init_early() {}
+ 
+ pub(super) fn init_percpu() {
+     #[cfg(feature = "irq")]
+-    sbi_rt::set_timer(0);
++    if axplat::percpu::this_cpu_id() == 0 {
++        sbi_rt::set_timer(0);
++    }
+ }
+ 
+ struct TimeIfImpl;
+@@ -23,12 +26,12 @@ impl TimeIf for TimeIfImpl {
+ 
+     /// Converts hardware ticks to nanoseconds.
+     fn ticks_to_nanos(ticks: u64) -> u64 {
+-        ticks * 1_000_000_000 / TICKS_PER_SEC
++        (ticks / 8) * 25 + (ticks % 8) * 25 / 8
+     }
+ 
+     /// Converts nanoseconds to hardware ticks.
+     fn nanos_to_ticks(nanos: u64) -> u64 {
+-        nanos * TICKS_PER_SEC / 1_000_000_000
++        (nanos / 25) * 8 + (nanos % 25) * 8 / 25
+     }
+ 
+     /// Return epoch offset in nanoseconds (wall time offset to monotonic clock start).
+@@ -47,6 +50,9 @@ impl TimeIf for TimeIfImpl {
+     /// A timer interrupt will be triggered at the specified monotonic time deadline (in nanoseconds).
+     #[cfg(feature = "irq")]
+     fn set_oneshot_timer(deadline_ns: u64) {
+-        sbi_rt::set_timer(Self::nanos_to_ticks(deadline_ns));
++        // CPU 1 receives the periodic tick via the interrupt matrix.
++        if axplat::percpu::this_cpu_id() == 0 {
++            sbi_rt::set_timer(Self::nanos_to_ticks(deadline_ns));
++        }
+     }
+ }
+diff --git a/patches/axtask/src/future/time.rs b/patches/axtask/src/future/time.rs
+index e75b759..86fadfa 100644
+--- a/patches/axtask/src/future/time.rs
++++ b/patches/axtask/src/future/time.rs
+@@ -9,6 +9,7 @@ use core::{
+ use axerrno::AxError;
+ use axhal::time::{TimeValue, wall_time};
+ use futures_util::{FutureExt, select_biased};
++use kspin::SpinNoIrq;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+ struct TimerKey {
+@@ -44,52 +45,28 @@ impl TimerRuntime {
+         Some(key)
+     }
+ 
+-    fn poll(&mut self, key: &TimerKey, cx: &mut Context<'_>) -> Poll<()> {
+-        if let Some(w) = self.wheel.get_mut(key) {
+-            *w = cx.waker().clone();
+-            Poll::Pending
+-        } else {
+-            Poll::Ready(())
+-        }
+-    }
+-
+-    fn cancel(&mut self, key: &TimerKey) {
+-        self.wheel.remove(key);
+-    }
+-
+-    fn wake(&mut self) {
+-        if self.wheel.is_empty() {
+-            return;
+-        }
+-
+-        let now = wall_time();
+-
+-        let pending = self.wheel.split_off(&TimerKey {
+-            deadline: now,
+-            key: u64::MAX,
+-        });
+-
+-        let expired = core::mem::replace(&mut self.wheel, pending);
+-        for (_, w) in expired {
+-            w.wake();
++    fn pop_expired(&mut self, now: TimeValue) -> Option<Waker> {
++        if self.wheel.first_key_value()?.0.deadline > now {
++            return None;
+         }
++        self.wheel.pop_first().map(|(_, waker)| waker)
+     }
+ }
+ 
+-percpu_static! {
+-    TIMER_RUNTIME: TimerRuntime = TimerRuntime::new(),
+-}
++// A sleeping task may resume on a different CPU. All CPUs must see the same
++// deadlines and key sequence when polling, cancelling or expiring its timer.
++static TIMER_RUNTIME: SpinNoIrq<TimerRuntime> = SpinNoIrq::new(TimerRuntime::new());
+ 
+ #[allow(dead_code)]
+ pub(crate) fn check_timer_events() {
+-    // SAFETY: only called in timer::check_events
+-    unsafe { TIMER_RUNTIME.current_ref_mut_raw() }.wake();
+-}
+-
+-fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {
+-    // FIXME: optimize `percpu` crate! should disable irq and provide more apis
+-    let _g = kernel_guard::NoPreemptIrqSave::new();
+-    f(unsafe { TIMER_RUNTIME.current_ref_mut_raw() })
++    let now = wall_time();
++    loop {
++        // Pop only due entries. Do not allocate a second tree on each tick or
++        // run a wake callback while holding the queue lock.
++        let expired = TIMER_RUNTIME.lock().pop_expired(now);
++        let Some(waker) = expired else { return };
++        waker.wake();
++    }
+ }
+ 
+ /// Future returned by `sleep` and `sleep_until`.
+@@ -100,13 +77,22 @@ impl Future for TimerFuture {
+     type Output = ();
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+-        with_current(|r| r.poll(&self.0, cx))
++        let waker = cx.waker().clone();
++        let mut runtime = TIMER_RUNTIME.lock();
++        let Some(slot) = runtime.wheel.get_mut(&self.0) else {
++            return Poll::Ready(());
++        };
++        let previous = core::mem::replace(slot, waker);
++        drop(runtime);
++        drop(previous);
++        Poll::Pending
+     }
+ }
+ 
+ impl Drop for TimerFuture {
+     fn drop(&mut self) {
+-        with_current(|r| r.cancel(&self.0));
++        let removed = TIMER_RUNTIME.lock().wheel.remove(&self.0);
++        drop(removed);
+     }
+ }
+ 
+@@ -117,7 +103,7 @@ pub async fn sleep(duration: Duration) {
+ 
+ /// Waits until `deadline` is reached.
+ pub async fn sleep_until(deadline: TimeValue) {
+-    let key = with_current(|r| r.add(deadline));
++    let key = TIMER_RUNTIME.lock().add(deadline);
+     if let Some(key) = key {
+         TimerFuture(key).await;
+     }
+diff --git a/src/init-board.sh b/src/init-board.sh
+index 013ffab..c1b30cc 100644
+--- a/src/init-board.sh
++++ b/src/init-board.sh
+@@ -3,7 +3,11 @@
+ export HOME=/root
+ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+ 
+-echo "Welcome to Starry OS on ESP32-S31 (riscv32, single hart)!"
++echo "Welcome to Starry OS on ESP32-S31 (riscv32)!"
+ echo
+ 
++if [ -x /bin/start-services ]; then
++    /bin/sh /bin/start-services
++fi
++
+ exec /bin/sh
+diff --git a/src/main.rs b/src/main.rs
+index cf78cda..29b5664 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -29,7 +29,9 @@ fn main() {
+     #[cfg(feature = "esp32s31")]
+     {
+         starry_kernel::board::print_banner();
++        starry_kernel::board::test_ipi();
+         starry_kernel::board::spawn_led_task();
++        starry_kernel::net_s31::init();
+         run(include_str!("init-board.sh"));
+         // The hello test exits; keep the board alive for the LED heartbeat.
+         starry_kernel::board::park();

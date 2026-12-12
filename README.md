@@ -6,6 +6,10 @@
 本仓库只保留“能复现成功”的最小必要内容，不记录开发过程；过程记录与逐日实验见
 [StarryOS-ESP32S31-port](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port)。
 
+**阶段三双核网络版**使用最小 loader、双 hart OpenSBI 和本地生成的根盘，
+支持 GMAC 千兆网口、HTTP、密钥 SSH、iperf3 和 pthread 压测。
+构建与联调见 [阶段三复现](REPRODUCE.md#阶段三双核网络版)。
+
 > 验证状态（2026-12-11）：按 [REPRODUCE.md](REPRODUCE.md) 从 GitHub 全新 clone
 > 上游 → 打补丁 → 从零编译 → 提取用户态 → 生成 payload → 刷入真机，
 > 启动进入 BusyBox shell，`uname` / `ls` / `ps` / `cat /proc/meminfo` / `free` / `echo`
@@ -114,7 +118,7 @@ docs/
 
 ## 已知限制
 
-- 没有网络驱动/协议栈，目前是**串口控制台**，不是 SSH；
+- 阶段二预编译镜像使用串口控制台。阶段三网络版默认使用静态 IPv4，串口仍可登录。
 - `free` / `/proc/meminfo` 的数值是占位值，不是真实内存；
 - 完整清单见 [docs/known-issues.md](docs/known-issues.md)。
 

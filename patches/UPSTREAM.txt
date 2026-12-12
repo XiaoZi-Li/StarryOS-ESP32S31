@@ -2,6 +2,8 @@ upstream: https://github.com/Starry-OS/StarryOS.git
 commit: 2e075accf4fb0aefdd1d252ebd9ccf29727d9923
 patch: esp32s31-port.patch
 apply: git apply --binary patches/esp32s31-port.patch
+stage3: esp32s31-stage3.patch (incremental, apply after esp32s31-port.patch)
+stage3-apply: STAGE3=1 bash tools/apply_port.sh
 
 The patch is a full snapshot of the port against the commit above:
 it adds the board platform package (patches/axplat-esp32s31), a QEMU
