@@ -145,6 +145,40 @@ tx clk pad+sel+180:  tx_ctrl=0x0d mac_debug=0x00620000 mmc_frames=0
 `ethernet@20350000`），用 `ethtool -d eth0` 或 `/dev/mem` 导一份寄存器做逐位
 对照——目前卡点就在这层没有参照物。
 
+**2026-12-12 晚：厂商参照物已经找到了**（在 `refs/esp32-s31-linux/linux` 里）
+
+- 备份的 `s31_linux_rc3_full_20261210.bin` 是 **WROOM-3 模组版**
+  （`Machine model: Espressif ESP32-S31-WROOM-3-N16R16V`），内核里有
+  `esp32s31-dwmac`/`stmmac`，但它的 dtb（在镜像 `0x53dc00`，size `0x1a65`）
+  里 `ethernet@20350000` 是 `status = "disabled"`，也没有 `phy-mode`/
+  `phy-handle`/`mdio` 子节点，所以模组镜像上看不到 `eth0`。
+- 权威定义在 `arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts`：
+  - TX 引脚 GPIO 8..13 是**纯 IO MUX function 2**（`ESP32S31_IOMUX(pin, 2)`）
+    + `bias-disable`；RX 用 `ESP32S31_IOMUX_IN(pin, 2, SIG_GMAC_RX*)`；
+    MDIO 走 GPIO 矩阵（GPIO5 MDC / GPIO6 MDO / GPIO6 MDI）；
+  - `phy-mode = "rgmii-id"`（RGMII 延迟在 PHY 内），`phy-handle = <&phy0>`，
+    emac 下带 `mdio` 子节点，PHY 复位用 GPIO7（`reset-gpios`，低有效，
+    10 ms/50 ms）；
+  - **TX 时钟是 SoC 内部的 `EMAC_REF`**，设备树完全不碰矩阵信号 185。
+- 据此做了一个实验（`probe_tx_clock`）：把信号 185 的
+  `GPIO_FUNC_IN_SEL` 三种取值都试了——默认 `0xc0`、`0x80`（IOMUX）、
+  `0x20d`（矩阵取自 pin 13），再加一帧 1500 字节的 threshold 模式发送：
+
+```
+tx clk in=default:  in185=0x000000c0 mac_debug=0x01120000 mmc_frames=0
+tx clk in=iomux:    in185=0x00000080 mac_debug=0x00220000 mmc_frames=0
+tx clk in=matrix13: in185=0x0000020d mac_debug=0x00220000 mmc_frames=0
+big frame 1500:     cur_tx: 2f046300 ×5（25 ms 不动） mmc_frames=0
+```
+
+结论：三种路由都发不出帧；大帧下 DMA 的当前缓冲指针 25 ms 不动。驱动里
+`gpio_matrix_in(13, SIG_GMAC_TX_CLK)` 已按厂商做法去掉（不再碰信号 185）。
+
+下一轮要做的：把模组镜像的 dtb 换成 coreboard 的（补 `phy-mode`/
+`phy-handle`/`mdio` + RGMII pinctrl 组），让厂商驱动在板上真正 probe，再用
+`devmem` 读 `0x20350000..+0x2000` 与 `0x20359000..+0x60` 逐位对照；或者按
+`br2-external/configs/coreboard1_defconfig` 直接构建 coreboard 整包。
+
 驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
 启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
 
