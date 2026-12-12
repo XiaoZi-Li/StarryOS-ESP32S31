@@ -241,6 +241,24 @@ static bool wait_for_opensbi(uint32_t *warm_entry)
 }
 
 /*
+ * Hart 0's own PMA: the IDF firmware leaves PSRAM read/write but not
+ * executable, and OpenSBI's esp32s31_pma_init() only runs on the cold boot
+ * hart.  Without an execute-capable PSRAM entry this hart faults on its first
+ * fetch from the firmware image and never reaches the warm boot path.  Entry
+ * 3 is unused here.
+ */
+static void prepare_hart0_pma(void)
+{
+    uint32_t cfg;
+
+    __asm__ volatile ("csrr %0, 0xbc0" : "=r"(cfg));
+    ESP_LOGI(TAG, "hart 0 pma before: cfg0=%08" PRIx32, cfg);
+
+    PMA_ENTRY_SET_NAPOT(3, PSRAM_BASE, PSRAM_PMA_SIZE,
+                        PMA_NAPOT | PMA_EN | PMA_R | PMA_W | PMA_X);
+}
+
+/*
  * Hart 0's last step.  Hart 1 starts from reset with both caches off; this
  * hart runs with them on and its PMP already allows a PSRAM fetch (the loader
  * turns CONFIG_ESP_SYSTEM_MEMPROT off: a locked PMP entry applies to M-mode
@@ -413,6 +431,9 @@ void app_main(void)
 
     ESP_LOGI(TAG, "opensbi ready: hart 0 joins at 0x%08" PRIx32,
              warm_entry);
+
+    /* OpenSBI's PMA setup is cold-boot only; this hart needs its own. */
+    prepare_hart0_pma();
 
     /* Linux has the UART now: no more logging from this hart. */
     esp_log_level_set("*", ESP_LOG_ERROR);

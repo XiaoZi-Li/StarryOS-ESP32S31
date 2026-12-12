@@ -19,32 +19,37 @@ pseudofs 没有实现 `statfs`，`df` 遍历到 `/proc` 时返回 EFAULT。
 S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有启用 `net-ng`
 与 sshd。当前唯一的交互方式是串口控制台（115200 8N1）。
 
-## 4. SMP 进行中：hart 0 已进 OpenSBI，但还不能被内核启动
+## 4. SMP 已跑通：最小 loader + 2-hart OpenSBI 下双核进内核
 
-默认镜像仍是厂商 loader（Wi-Fi/蓝牙/Thread 固件跑 hart 0，只有 hart 1 给 Linux）。
-2026-12-11 的 SMP 实验走另一套引导链，产物在 `loader-smp/`：
+2026-12-12 晚起，默认镜像换成“最小 loader”这套引导链后是**双核**运行
+（`smp = 2`、`Secondary CPU 1 init OK`，用户进程可被调度到 CPU 1）。产物：
 
-- **最小 loader**（无射频、无 ESP-Hosted）：拷贝镜像后先起 hart 1，等 OpenSBI
-  在 SRAM `0x2F04FF00` 发布 warm entry，再让 hart 0 跳 `_start_warm`。
+- **最小 loader**（`loader-smp/`，无射频、无 ESP-Hosted）：拷贝镜像后先起
+  hart 1，等 OpenSBI 在 SRAM `0x2F04FF00` 发布 warm entry，再给 hart 0 补一条
+  PSRAM 的 RWX PMA 条目并跳 `_start_warm`。
 - **OpenSBI** 改成 2 hart（`hart_count = 2`、`hart_index2id = {1, 0}`，hart 1 是
-  boot hart）。串口可见 `Platform HART Count : 2`、`Domain0 HARTs : 0x1*,0x0*`。
-- **双 hart 已进内核**（2026-12-12）：`smp = 2`，hart 0 作为 logical CPU 1 完成
-  percpu、MM、调度器初始化（`Secondary CPU 1 init OK`），内核继续进入用户态。
-  平台包实现了 `_start_secondary`，`cpu_boot` 走 SBI HSM。
+  boot hart），串口可见 `Platform HART Count : 2`、`Domain0 HARTs : 0x1*,0x0*`。
+- **内核**开启 `smp`（`APP_FEATURES="esp32s31 smp"`），平台包实现
+  `_start_secondary`，`cpu_boot` 走 SBI HSM。
 - **跨核中断走 HP_SYS 的 CPU-to-CPU 源**：写另一颗 hart 的 CLIC 块会挂死总线，
   所以 IPI 改用 `ETS_CPU_INTR_FROM_CPU_0`（matrix source 65）→ CLIC 16，
   触发是写 `0x2058_6010`；内核 mmio 增加 `[0x2058_6000, 0x1000]`。
-- **未解决（M4）**：带最小 loader 时，进入用户态后 init 的第一条输出不出现、
-  心跳停；换成厂商 loader（`0x50000` 备份）同一个内核就能正常进 shell。
-  已隔离：与 OpenSBI、hart 0 是否进 OpenSBI、内核 SMP 改动、启动时序均无关，
-  是**最小 loader 少了厂商 loader 的某项初始化**。线索：用户 init 入口
-  `ip=0x406ab78` 在 flash XIP 窗口，首位嫌疑是 flash/cache 初始化差异。
-  板子当前恢复为可用配置（厂商 loader + 2-hart OpenSBI + 单核 payload）。
 - **CLIC 每 hart 映射**：hart 1 占低位块（M `0x10800000`、S `0x10A00000`），
   hart 0 在 `+0x10000`；写反会让 S-mode 定时器中断注入到另一颗 hart。
 
-上板踩到、（已规避的）两颗芯片级“坑”：
+上板踩到、（已规避的）芯片级“坑”：
 
+- **hart 0 的 PMA 没有 PSRAM 条目**。IDF 固件的 PMA 只覆盖内部 SRAM/flash，
+  OpenSBI 的 `esp32s31_pma_init()` 又只在 cold boot hart 上跑，于是 warm boot
+  的 hart 0 一取指就挂（没有任何打印，`hart_start` 却返回成功）。最小 loader
+  要自己补 `PMA_ENTRY_SET_NAPOT(3, PSRAM...)`（`loader-smp/main/main.c`）。
+- **SBI 缓存扩展的锁不能在射频共享内存里**。取指页错误后的 I-cache 同步走
+  厂商扩展 `0x09000612`，平台原来的自旋锁在 `ESP_SHM`（`0x2F05xxxx`）：
+  有射频时可访问，最小 loader 不启动射频时访问会挂住，表现为“进用户态后
+  静默”。锁已搬到固件自身内存。
+- **HSM 等待不能用 `wfi`**。去掉跨 hart CLIC 写之后没有中断能唤醒它，`wfi()`
+  会一直睡；warm boot 路径改为忙等（`sbi_hsm_read_state()` 走 PSRAM 非缓存
+  别名）。
 - **锁定 PMP 对 M 模式生效**。IDF 默认 `CONFIG_ESP_SYSTEM_MEMPROT` 会用一条
   锁定的 RW（无 X）PMP 条目盖住 `[0x50000000, 0x52000000)`，hart 0 能读写
   PSRAM 却不能从 PSRAM 取指（`mcause = 1`，MEPC = 跳转目标）。loader 必须
@@ -53,6 +58,9 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
   `coldboot_done` 和握手字；另外 `esp32s31_apm_init()` 写的是全局 APM 寄存器，
   不能在 warm boot 重跑（被 APM 拦下的访问返回 0，正在取指的 hart 1 会执行到
   全 0 而卡死）。
+
+遗留：用户态每进一个新代码页都要走一次取指页错误 + 整页 I-cache 同步，命令
+能跑但偏慢；TLB shootdown 还没在真机上压过。
 
 刷写：`loader-smp` 的 app 写 `0x50000`，OpenSBI 写 `0x10000`（`opensbi` 分区）。
 厂商 `factory` 应用已备份在 `E:\ESP\personal_demo\s31\backup\vendor_factory_app_0x50000.bin`，
