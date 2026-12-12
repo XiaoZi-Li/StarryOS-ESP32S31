@@ -31,12 +31,14 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
 - **双 hart 已进内核**（2026-12-12）：`smp = 2`，hart 0 作为 logical CPU 1 完成
   percpu、MM、调度器初始化（`Secondary CPU 1 init OK`），内核继续进入用户态。
   平台包实现了 `_start_secondary`，`cpu_boot` 走 SBI HSM。
-- **未解决（M4）**：进入用户态后 init 会停住。根因是这颗芯片**不能跨 hart 写
-  CLIC**：`ipi_send` 里写另一颗 hart 的 CLIC 块会让发起方卡死在 SBI ecall 里
-  （总线挂死），因此没有可用的跨核中断；目前 HSM 唤醒靠把
-  `sbi_hsm_hart_wait` 改成轮询（走 PSRAM 的 cache-bypass 别名 `+0x7000_0000`）。
-  双核调度/IPI 需要另找唤醒机制（如 interrupt matrix 里可由软件触发、能路由到
-  指定 hart 的 source），或把跨核同步全部改成 cache-bypass + 轮询。
+- **跨核中断走 HP_SYS 的 CPU-to-CPU 源**：写另一颗 hart 的 CLIC 块会挂死总线，
+  所以 IPI 改用 `ETS_CPU_INTR_FROM_CPU_0`（matrix source 65）→ CLIC 16，
+  触发是写 `0x2058_6010`；内核 mmio 增加 `[0x2058_6000, 0x1000]`。
+- **未解决（M4）**：进入用户态后 init 的第一条输出不出现（单核时会打印
+  `Welcome to Starry OS...`）。怀疑跨核数据可见性：两核 D-cache 不共享，
+  内核锁/数据通路默认一致缓存。下一步在 init 路径打点定位卡住的系统调用，
+  再决定给共享数据加 cache 维护（PSRAM cache-bypass 别名 `+0x7000_0000`）
+  还是让内核数据访问改走 uncached。
 
 上板踩到、（已规避的）两颗芯片级“坑”：
 
