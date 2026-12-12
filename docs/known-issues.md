@@ -165,8 +165,8 @@ CoreBoard-1，应用镜像 `0x3ff000` 字节，CRC32 `0x92478fe0`。网络根盘
 
 双核 300 轮通过，串行计算 61.982 s、并行 30.988 s，加速 2.00 倍。
 压测期间 10 次 HTTP 请求正文均正确。吞吐测试后又完成 30 轮、板内 HTTP
-回环和串口 sleep 测试。Dropbear 已在修复栈大小前完成密钥登录和远程
-`uname -a`，最终镜像确认进程运行及外部 SSH 协议响应，登录尚待重验。
+回环和串口 sleep 测试。最终镜像通过 Dropbear 公钥登录复验，远程执行
+`echo SSH_OK && uname -a` 返回 `SSH_OK` 和 `Linux starry 10.0.0 10.0.0 riscv32 GNU/Linux`。
 
 ## 已修复
 
