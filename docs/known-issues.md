@@ -28,12 +28,15 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
   在 SRAM `0x2F04FF00` 发布 warm entry，再让 hart 0 跳 `_start_warm`。
 - **OpenSBI** 改成 2 hart（`hart_count = 2`、`hart_index2id = {1, 0}`，hart 1 是
   boot hart）。串口可见 `Platform HART Count : 2`、`Domain0 HARTs : 0x1*,0x0*`。
-- hart 0 已经进 OpenSBI，停在 `sbi_hsm_hart_wait` 里等启动请求；内核仍以
-  `smp = 1` 跑在 hart 1 上，功能不受影响。
-- **剩余工作**：平台 IPI 设备（CLIC 每 hart 一块，核间偏移 `+0x10000`：
-  M-CLIC `0x10800000 / 0x10900000`，S-CLIC `0x10A00000 / 0x10B00000`）；
-  `sbi_hsm_hart_wait` 的自旋读取需要加 D-cache 失效（两核 D-cache 不共享）；
-  然后内核开 `max-cpu-num = 2` 并实现 `_start_secondary`。
+- **双 hart 已进内核**（2026-12-12）：`smp = 2`，hart 0 作为 logical CPU 1 完成
+  percpu、MM、调度器初始化（`Secondary CPU 1 init OK`），内核继续进入用户态。
+  平台包实现了 `_start_secondary`，`cpu_boot` 走 SBI HSM。
+- **未解决（M4）**：进入用户态后 init 会停住。根因是这颗芯片**不能跨 hart 写
+  CLIC**：`ipi_send` 里写另一颗 hart 的 CLIC 块会让发起方卡死在 SBI ecall 里
+  （总线挂死），因此没有可用的跨核中断；目前 HSM 唤醒靠把
+  `sbi_hsm_hart_wait` 改成轮询（走 PSRAM 的 cache-bypass 别名 `+0x7000_0000`）。
+  双核调度/IPI 需要另找唤醒机制（如 interrupt matrix 里可由软件触发、能路由到
+  指定 hart 的 source），或把跨核同步全部改成 cache-bypass + 轮询。
 
 上板踩到、（已规避的）两颗芯片级“坑”：
 

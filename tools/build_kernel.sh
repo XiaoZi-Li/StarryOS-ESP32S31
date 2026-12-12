@@ -49,10 +49,12 @@ if ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" 2>/dev/null 
 fi
 
 cd "$STARRYOS_DIR"
+# APP_FEATURES can be overridden from the environment (e.g. "esp32s31 smp").
+APP_FEATURES="${APP_FEATURES:-esp32s31}"
 make ARCH=riscv32 \
      MYPLAT=axplat-esp32s31 \
      PLAT_CONFIG="$PLAT_CONFIG" \
-     APP_FEATURES=esp32s31 \
+     APP_FEATURES="$APP_FEATURES" \
      BUS=mmio \
      DWARF=n \
      MEM="$MEM" \
