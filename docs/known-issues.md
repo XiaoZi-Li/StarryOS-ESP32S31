@@ -211,9 +211,41 @@ big frame 1500:     cur_tx: 2f046300 ×5（25 ms 不动） mmc_frames=0
 
 结论：CNNT 时钟、焊盘、描述符、DMA、MAC 控制寄存器都已核对到与厂商一致，
 SOC 侧的差异只剩「MAC 内部 tx_clk/rx_clk 是否真的接上」这一层，而这层只能靠
-厂商驱动的实测寄存器来判定。所以下一步仍是**换 coreboard 设备树让厂商 stmmac
-在板上 probe**，`devmem` 读回 `0x20350000..+0x2000`、`0x20359000..+0x60`、
-`0x205870c8` 与我们逐位比对。
+厂商驱动的实测寄存器来判定。
+
+### 2026-12-13：拿到 IDF 的 S31 EMAC 权威实现
+
+ESP-IDF 6.1 里就有这颗芯片的完整 EMAC 驱动与寄存器模型：
+
+- `components/esp_eth/src/mac/esp_eth_mac_esp.c`、`esp_eth_mac_esp_dma.c`、
+  `esp_eth_mac_esp_gpio.c`（DMA 描述符 + GPIO/矩阵）；
+- `components/esp_hal_emac/esp32s31/include/hal/emac_ll.h`（寄存器位域，
+  含 `EMAC_LL_INTERFRAME_GAP_96BIT = 0`、`EMAC_LL_PREAMBLE_LENGTH_7` 等）；
+- `components/esp_hal_emac/esp32s31/emac_hal.c`（初始化顺序）。
+
+据此又修了一处并按它的做法验证：
+
+- **描述符要链式，不是环式**：IDF 对每个 TX 描述符都置
+  `TDES0.SecondAddressChained = 1`（TDES3 指向下一个描述符），RX 用
+  `RDES1` 的同名位。我们原来用环模式 + `TDES3 = 0`，DMA 拿不到下一个地址。
+  已改成链式（`TDES0_TCH`、`RDES3 = next`）。
+  改后 `DMA_STATUS` 的状态字段随之变化，但收发计数仍为 0。
+- 顺带核对：`GMAC_CONTROL` 的 IFG（bits 5:3）应该为 0（96 bit times），
+  我们的值本来就是 0；PRELEN 也是默认值，不是这两个。
+
+**下一步（明确的收尾路径）**：把 IDF 的 `emac_hal.c` 初始化序列与
+`esp_eth_mac_esp_dma.c` 的收发路径逐段移植进 `kernel/src/eth.rs`——那是在
+这颗芯片上跑通过的实现，比继续靠猜寄存器可靠得多。移植时重点保留它
+`emac_ll_*` 的调用顺序（DMA 配置 → MAC 配置 → 描述符 → 使能 TX/RX）。
+
+**厂商镜像路线已证否**：`s31_linux_rc3_full_20261210.bin` 是 WROOM-3 模组版，
+它的内核根本没有 stmmac（`CONFIG_STMMAC_ETH` 只在
+`br2-external/board/esp32s31/linux-coreboard1.fragment` 里）；而
+`refs/esp32-s31-linux/linux` 是精简树（无内核 Makefile），交叉工具链又是
+GCC 11（7.3.7 内核要求更高），所以「编一份 coreboard 内核取寄存器」这条路
+在本机走不通。已确认 dtb 补丁能让
+`/proc/device-tree/soc/ethernet@20350000/status` 变 `okay`，但驱动不在，
+没有 probe。
 
 驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
 启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
