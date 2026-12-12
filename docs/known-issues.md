@@ -121,10 +121,29 @@ tx timeout: tdes0=0xb0000000 dma_status=0x04260404 cur_tx=0x2f046300
   TX FIFO 约 3.3 KiB，够一整帧）、复位后 TX FIFO flush（`FTF`，flush 前后
   水位都是 0，说明 FIFO 里本来就没有旧数据）。
 
+在板子上做过的两组进一步实验（都在 `kernel/src/eth.rs` 里，可复跑）：
+
+1. **状态是否在动**：把 `GMAC_DEBUG`/`DMA_STATUS` 每 10 ms 采一次、共 8 次，
+   8 个值**完全一样**（`0x01120000/0x04260404`）——发送状态机是冻结的，
+   不是“慢”。所以问题不是吞吐或超时太短。
+2. **RGMII TX 时钟 mux**：`CNNT_EMAC_TX_CTRL` 的 4 种组合逐个试（每次都重置
+   环并 flush FIFO），结果全部 `mmc_frames=0`：
+
+```
+tx clk 180:          tx_ctrl=0x08 mac_debug=0x01120000 mmc_frames=0
+tx clk pad+180:      tx_ctrl=0x09 mac_debug=0x00220000 mmc_frames=0
+tx clk sel+180:      tx_ctrl=0x0c mac_debug=0x00620000 mmc_frames=0
+tx clk pad+sel+180:  tx_ctrl=0x0d mac_debug=0x00620000 mmc_frames=0
+```
+
+`mac_debug` 会随 mux 变化（`CLK_SEL=1` 时 FIFO 读写控制器位都起来），说明
+时钟选择确实进了 MAC、寄存器通路是通的，但发送帧计数始终不增长。
+
 下一步建议：① 对照厂商 stmmac `stmmac_hw_setup`/`stmmac_xmit` 里我们**没有**
-碰的位（尤其 `GMAC_CONTROL.TC/TE` 之外的 TSO/TSE、`DMA_CONTROL.OSF`、
-以及 `DMA_STATUS` 里 TX FIFO 的写指针状态）；② 用 jtag/`GMAC_DEBUG` 的
-`TXFIFO write controller active` 位判断是 DMA 没写完 SOP 还是 MAC 没读到。
+碰的位（尤其 `GMAC_CONTROL` 的 TSO/TSE、`DMA_CONTROL.OSF`）；② 最靠谱的是
+刷一份**启用 EMAC 的厂商 Linux**（Function-CoreBoard 的 dts 才 enable
+`ethernet@20350000`），用 `ethtool -d eth0` 或 `/dev/mem` 导一份寄存器做逐位
+对照——目前卡点就在这层没有参照物。
 
 驱动代码在 `kernel/src/eth.rs`（含回环自检与 DHCP DISCOVER 自测），
 启动后由 `s31-eth` 任务打印一次摘要，不影响其它功能。
