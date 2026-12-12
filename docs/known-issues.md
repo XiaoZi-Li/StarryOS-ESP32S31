@@ -34,11 +34,14 @@ S31 的 Wi-Fi 固件跑在 hart 0，StarryOS 还没有网络驱动，也没有�
 - **跨核中断走 HP_SYS 的 CPU-to-CPU 源**：写另一颗 hart 的 CLIC 块会挂死总线，
   所以 IPI 改用 `ETS_CPU_INTR_FROM_CPU_0`（matrix source 65）→ CLIC 16，
   触发是写 `0x2058_6010`；内核 mmio 增加 `[0x2058_6000, 0x1000]`。
-- **未解决（M4）**：进入用户态后 init 的第一条输出不出现（单核时会打印
-  `Welcome to Starry OS...`）。怀疑跨核数据可见性：两核 D-cache 不共享，
-  内核锁/数据通路默认一致缓存。下一步在 init 路径打点定位卡住的系统调用，
-  再决定给共享数据加 cache 维护（PSRAM cache-bypass 别名 `+0x7000_0000`）
-  还是让内核数据访问改走 uncached。
+- **未解决（M4）**：带最小 loader 时，进入用户态后 init 的第一条输出不出现、
+  心跳停；换成厂商 loader（`0x50000` 备份）同一个内核就能正常进 shell。
+  已隔离：与 OpenSBI、hart 0 是否进 OpenSBI、内核 SMP 改动、启动时序均无关，
+  是**最小 loader 少了厂商 loader 的某项初始化**。线索：用户 init 入口
+  `ip=0x406ab78` 在 flash XIP 窗口，首位嫌疑是 flash/cache 初始化差异。
+  板子当前恢复为可用配置（厂商 loader + 2-hart OpenSBI + 单核 payload）。
+- **CLIC 每 hart 映射**：hart 1 占低位块（M `0x10800000`、S `0x10A00000`），
+  hart 0 在 `+0x10000`；写反会让 S-mode 定时器中断注入到另一颗 hart。
 
 上板踩到、（已规避的）两颗芯片级“坑”：
 
