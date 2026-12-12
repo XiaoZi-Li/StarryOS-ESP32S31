@@ -3,12 +3,29 @@
 把 [StarryOS](https://github.com/Starry-OS/StarryOS) 移植到 **ESP32-S31-Function-CoreBoard-1**
 （RV32IMAC、Sv32、16 MB PSRAM、CLIC）的**完整可复现路线**。
 
-本仓库只保留“能复现成功”的最小必要内容，不记录开发过程；过程记录与逐日实验见
-[StarryOS-ESP32S31-port](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port)。
+## 阶段三 · 双核网络版
 
-**阶段三双核网络版**使用最小 loader、双 hart OpenSBI 和本地生成的根盘，
-支持 GMAC 千兆网口、HTTP、密钥 SSH、iperf3 和 pthread 压测。
-构建与联调见 [阶段三复现](REPRODUCE.md#阶段三双核网络版)。
+**板子已经刷好时**，下载或克隆后双击 [docs/stage3-retest.html](docs/stage3-retest.html)。
+在 GitHub 查看时请用 Download raw file 保存 HTML，再用浏览器打开。
+手册包含可复制命令、串口日志检查、SSH 登录、压测、同板 Linux 对照与恢复。
+
+| 目的 | 仓库与入口 |
+|---|---|
+| 构建、刷写、复测 | 本仓库 [StarryOS-ESP32S31](https://github.com/XiaoZi-Li/StarryOS-ESP32S31) 提供最小 loader、基础与阶段三增量补丁、网络根盘、串口及基准工具。按[阶段三构建步骤](REPRODUCE.md#阶段三双核网络版)使用 `STAGE3=1`。 |
+| 阅读驱动、启动链和实验记录 | [StarryOS-ESP32S31-port](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port) 提供分模块源文件与补丁。[实验 10](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/blob/main/stage2-riscv32/experiment-10-smp-hart0.md) 第 10.4 节说明双核引导链，第十一节记录最终版网络与 SMP 验收。 |
+
+电脑通过 USB-C 数据线连接 UART（CP210x，115200 8N1），通过网线直连 RJ45。
+电脑有线网卡为 `192.168.1.50/24`，板端为 `192.168.1.51/24`。
+串口按回车进入 BusyBox。HTTP 80 和公钥 SSH 22 自动启动，iperf3 在板端用
+`iperf3 -4 -s &` 启动。网络根盘、主机密钥和配套 payload 在本地生成。
+
+**验收状态**：千兆全双工、DMA/cache 自检、双向 IPI、HTTP、SSH 和 300 轮双核压测均有真机通过记录。
+单流 TCP 收 / 发中位数 58.03 / 45.02 Mbps。追加复测中出现接收超时伴随串口停顿，
+持续运行稳定性仍待排查。详见[实测与限制](docs/known-issues.md)。
+
+## 阶段二 · 单核预编译版
+
+下文的 `prebuilt/`、单核横幅和原厂引导链对应阶段二。复测阶段三请从上面的双核网络版入口开始。
 
 > 验证状态（2026-12-11）：按 [REPRODUCE.md](REPRODUCE.md) 从 GitHub 全新 clone
 > 上游 → 打补丁 → 从零编译 → 提取用户态 → 生成 payload → 刷入真机，
@@ -19,7 +36,7 @@
 > 该验证对应的固定版本是标签
 > [`v0.1.1-bringup`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/tree/v0.1.1-bringup)。
 
-## 你会得到什么
+### 启动现象
 
 上电后串口（115200 8N1）出现：
 
@@ -42,9 +59,9 @@ PID   USER     COMMAND
    13 root     {busybox} ps
 ```
 
-## 两条使用路径
+### 阶段二的两条使用路径
 
-### A. 只想跑起来（推荐）
+#### A. 直接刷写单核镜像
 
 1. **刷一次原厂 Linux 基础固件**（提供 ESP loader、OpenSBI、分区表）：
    从 [annoyedmilk/esp32-s31-linux releases](https://github.com/annoyedmilk/esp32-s31-linux/releases)
@@ -71,7 +88,7 @@ PID   USER     COMMAND
 > 基础固件只需要刷一次；之后每次更新 StarryOS 只覆盖 `0x210000` 处的 linux 分区。
 > 原厂 Linux 整片备份可用阶段一脚本随时回退。
 
-### B. 从源码构建
+#### B. 从源码构建
 
 见 [REPRODUCE.md](REPRODUCE.md)。核心就是三步：
 
@@ -88,9 +105,10 @@ git -C StarryOS apply /path/to/patches/esp32s31-port.patch
 
 ```
 patches/
-  esp32s31-port.patch   对 StarryOS 2e075ac 的完整移植补丁（含本地 crate）
+  esp32s31-port.patch   对 StarryOS 2e075ac 的基础移植补丁（含本地 crate）
+  esp32s31-stage3.patch 阶段三双核网络增量补丁
 prebuilt/
-  StarryOS_esp32s31_payload.bin          真机验证过的部署包（4 MiB）
+  StarryOS_esp32s31_payload.bin          阶段二单核部署包（4 MiB）
   StarryOS_esp32s31_payload.bin.manifest 12 字节 SIZE/CRC32 清单
 tools/
   apply_port.sh         克隆上游并应用补丁
@@ -102,6 +120,7 @@ tools/
   flash_starry.ps1      Windows 一键刷写（linux 分区）
   serial_probe.ps1      串口复位与日志采集
 docs/
+  stage3-retest.html    阶段三离线手动复测手册
   hardware.md           板子、串口、内存布局
   known-issues.md       已知问题与限制
   troubleshooting.md    常见故障排查
@@ -114,7 +133,7 @@ docs/
 | 开发板 | ESP32-S31-Function-CoreBoard-1 |
 | 模组 | ESP32-S31-WROOM-3-N16R16V（16 MB Flash + 16 MB PSRAM） |
 | 串口 | CP210x，115200 8N1（也是烧录口） |
-| 前置固件 | 原厂 Linux 镜像（含 loader / OpenSBI / 分区表） |
+| 引导链 | 阶段二用原厂 Linux 基础固件，阶段三用原模组分区表、最小 loader 和双 hart OpenSBI |
 
 ## 已知限制
 

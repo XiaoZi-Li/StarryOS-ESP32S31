@@ -1,7 +1,8 @@
 # 从源码复现 StarryOS on ESP32-S31
 
-本文是**唯一需要照着做**的步骤清单。全部命令在一台 Ubuntu 22.04（WSL2 也可以）
-上按顺序执行即可得到与 Releases 中一致的 payload。
+已刷双核镜像时，可直接下载并打开[阶段三手动复测手册](docs/stage3-retest.html)。
+从源码构建双核网络版请先看[阶段三专节](#阶段三双核网络版)，使用其中的引导链、
+增量补丁与带独立密钥的网络根盘。前 11 节记录阶段二单核版本的环境与步骤。
 
 ```
 原厂 Linux 镜像 ──unsquashfs──> busybox + libc.so ──mke2fs──> rootfs.ext2 ┐

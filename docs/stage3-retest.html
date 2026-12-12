@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-S31 · StarryOS 阶段三手动复测</title>
+<style>
+:root{--ink:#172c32;--dim:#52686c;--line:#d8e1e0;--paper:#f3f6f5;--deep:#112b33;--jade:#00695c;--mint:#b0f1d6;--mono:"IBM Plex Mono",Consolas,"Microsoft YaHei",monospace}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.76 Inter,"Microsoft YaHei UI","PingFang SC",sans-serif;overflow-wrap:anywhere}
+a{color:var(--jade);text-underline-offset:4px}
+button,input,textarea{font:inherit}
+button,summary,input[type=checkbox]{cursor:pointer}
+button{border:1px solid var(--line);background:white;border-radius:7px;padding:5px 12px;color:var(--ink);font-size:14px}
+button:hover{border-color:var(--jade);color:var(--jade)}
+:focus-visible{outline:3px solid #e79835;outline-offset:3px}
+.wrap{max-width:1230px;padding:0 38px;margin:auto}
+header{background:var(--deep);color:white;border-top:5px solid #64deba}
+.top,.tools,.bar,.foot,nav a,.track,.wire,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.top{padding:20px 0;border-bottom:1px solid #36515a;font-size:14px;color:#d5e6e9}
+.brand{font:600 16px var(--mono);letter-spacing:.03em;color:white}
+.brand b{color:#75eac3}
+.tools button{color:white;border-color:#516970;background:transparent}
+.tools button:hover,.bar button:hover{background:#34535b}
+.hero{display:grid;grid-template-columns:1fr 405px;align-items:center;gap:38px;padding:38px 0 44px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(31px,3.1vw,47px);line-height:1.3;letter-spacing:-.04em;margin:10px 0 14px}
+.hero p{color:#c4d7db;max-width:630px}
+.eyebrow{font:600 14px var(--mono);color:var(--mint);letter-spacing:.06em}
+.map{border:1px solid #3c5861;border-radius:13px;background:#193740;padding:17px 21px}
+.map .row{font-weight:600;font-size:15px}
+.wire{font:14px var(--mono);margin:14px 0;color:#e7f3f5;gap:9px}
+.wire i{flex:1;position:relative;border-top:2px solid #69d4b1}
+.wire i:before,.wire i:after{content:"";width:7px;height:7px;position:absolute;background:#69d4b1;border-radius:50%;top:-4.5px}
+.wire i:after{right:0}
+.wire small{color:var(--mint);font:12px var(--mono)}
+.map p{font-size:13px;border-top:1px solid #3c5861;padding-top:10px}
+.layout{display:grid;grid-template-columns:224px minmax(0,1fr);gap:36px;padding-top:28px;padding-bottom:70px}
+aside{position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow:auto}
+.track{font-weight:600;font-size:15px}
+#count,.num{font-family:var(--mono);color:var(--jade)}
+progress{width:100%;height:7px;border:0;display:block;margin:12px 0 16px;border-radius:4px;overflow:hidden;background:#dbe4e2;accent-color:var(--jade)}
+progress::-webkit-progress-bar{background:#dbe4e2}
+progress::-webkit-progress-value{background:var(--jade)}
+nav a{padding:8px 10px;justify-content:flex-start;text-decoration:none;font-size:15px;color:#334b50;border-radius:7px}
+nav a:hover,nav a.active{background:#dcece6;color:#005c51}
+nav span{font:14px var(--mono);width:20px;color:#647b7f}
+nav a.done span{color:var(--jade);font-weight:bold}
+aside small{display:block;color:var(--dim);font-size:13px;margin:15px 0 8px}
+main{min-width:0}
+section,.config{background:white;border:1px solid var(--line);border-radius:14px;margin-bottom:20px;padding:27px 30px;scroll-margin-top:18px}
+.config{padding:13px 22px}
+summary{font-weight:600;color:var(--jade)}
+.config summary{font-size:15px}
+.fields{display:grid;grid-template-columns:130px 1fr;gap:14px;margin:16px 0}
+.fields label{font-size:14px}
+.fields input,textarea{display:block;width:100%;border:1px solid #b4c9c6;border-radius:6px;padding:8px 10px;font:14px/1.5 var(--mono);color:var(--ink);background:#f7faf9}
+input:invalid{border-color:#b53425}
+h2{font-size:24px;line-height:1.5;letter-spacing:-.02em;display:flex;align-items:baseline;gap:13px}
+.num{font-size:17px}
+h3{font-size:17px;line-height:1.6;margin:22px 0 6px}
+p,ul,ol{margin:10px 0}
+ul,ol{padding-left:1.35em}
+li+li{margin-top:6px}
+code{font: .94em/1.65 var(--mono);color:#18574e;background:#edf5f2;border-radius:4px;padding:2px 5px}
+.block{border-radius:10px;background:#122b33;color:#f5fcfc;margin:13px 0 10px;overflow:hidden;break-inside:avoid}
+.bar{padding:8px 14px 8px 17px;background:#203e46;color:#cbebed;font-size:13px}
+.bar button{color:white;background:transparent;border:1px solid #57727a;padding:3px 12px;min-width:82px;flex-shrink:0}
+.bar button.ok{border-color:#72d9b4;color:var(--mint)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 var(--mono);padding:15px 18px;margin:0;tab-size:4}
+.pass,.note,.warn{background:#eef7f3;color:#1d5b4e;border-left:3px solid #259579;padding:11px 15px;margin:14px 0;border-radius:0 7px 7px 0;font-size:15px}
+.note{color:#425e68;border-color:#82a2ad;background:#f0f5f6}
+.warn{color:#774718;border-color:#d99642;background:#fff6e6}
+.foot{border-top:1px solid var(--line);padding-top:16px;margin-top:21px;font-size:15px;flex-wrap:wrap}
+.foot label{display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:600}
+.foot a{text-decoration:none}
+input[type=checkbox]{width:19px;height:19px;margin:0;accent-color:var(--jade)}
+section.checked{border-color:#7cbaa7}
+details{margin:15px 0}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:13px 0}
+th,td{text-align:left;padding:10px 9px;border-bottom:1px solid var(--line)}
+th{color:var(--dim);font-weight:500;background:var(--paper)}
+td strong{color:var(--jade)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:17px}
+.cols article{border:1px solid var(--line);padding:16px;border-radius:10px;min-width:0}
+.cols h3{margin-top:0}
+.cols p,.muted{font-size:14px;color:var(--dim)}
+#checks{list-style:none;padding:0;font:14px/1.65 var(--mono)}
+#checks li{padding:6px 10px;background:#f3f6f5;color:var(--dim);border-radius:5px}
+#checks li.hit{color:var(--jade);background:#e6f6ee}
+#checks li.miss{color:#854912;background:#fff4e1}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#0d554c;color:white;border-radius:9px;padding:10px 20px;max-width:94%;box-shadow:0 4px 20px #0002;z-index:4}
+#toast:empty{display:none}
+@media(max-width:970px){
+.wrap{padding-left:22px;padding-right:22px}
+.hero{grid-template-columns:1fr 350px;gap:24px}
+.layout{grid-template-columns:1fr;gap:15px}
+aside{position:static;max-height:none}
+nav{display:flex;overflow:auto;gap:5px;padding-bottom:6px}
+nav a{white-space:nowrap;gap:6px}
+aside small{display:inline-block;margin:4px 12px 0 0}
+}
+@media(max-width:760px){
+.wrap{padding-left:14px;padding-right:14px}
+.hero{display:block;padding:24px 0}
+.map{margin-top:20px;padding:15px}
+.wire{font-size:12px;gap:5px}
+.wire small{font-size:11px}
+.top{padding:13px 0}
+.brand{font-size:14px}
+.tools{gap:5px}
+.tools button{font-size:12px;padding:4px 7px}
+section{padding:19px 15px}
+.cols,.fields{grid-template-columns:minmax(0,1fr)}
+h2{font-size:21px}
+pre{font-size:13px;padding:13px}
+th,td{padding:8px 4px;font-size:13px}
+.bar{padding:7px 10px}
+}
+@media print{
+aside,.tools,.config,.foot a,button,#toast,#analysis{display:none}
+.wrap,.layout,.hero{display:block;padding:0}
+header,body,.bar,.map,.block{background:white;color:black}
+header{border:0}
+.top,.hero p,.eyebrow,.brand,.wire,.wire small,.brand b{color:black}
+section{border:0;padding:8px;margin:12px 0}
+details>*,details::details-content{display:block!important;content-visibility:visible!important}
+h2,h3,summary{break-after:avoid}
+pre{border:1px solid #aaa;font-size:10pt}
+}
+</style>
+</head>
+<body>
+<header id="top">
+<div class="wrap">
+<div class="top"><div class="brand"><b>StarryOS</b> / ESP32-S31</div>
+<div class="tools"><button id="jump">继续复测</button><button id="print">打印 / PDF</button></div></div>
+<div class="hero">
+<div>
+<div class="eyebrow">阶段三 · CoreBoard-1</div>
+<h1>双核与千兆网口复测</h1>
+<p>从已刷好双核网络镜像的板子开始。先接两根线，再验证启动、登录、并发和吞吐。每条命令都标明了执行位置，复制后粘贴到对应终端运行。</p>
+</div>
+<div class="map" aria-label="电脑到开发板的两条连接">
+<div class="row"><span>Windows 电脑</span><span>ESP32-S31</span></div>
+<div class="wire"><span data-port>COM10</span><i></i><small>USB 数据线</small><i></i><span>UART Type-C</span></div>
+<div class="wire"><span>192.168.1.50</span><i></i><small>网线</small><i></i><span>192.168.1.51</span></div>
+<p>115200 · 8N1 · 无流控　/　RJ45 · 1 Gbps 全双工</p>
+</div></div></div>
+</header>
+<div class="wrap layout">
+<aside>
+<div class="track"><span>本次手动复测</span><span id="count">0 / 6</span></div>
+<progress value="0" max="6" aria-label="已通过项目"></progress>
+<nav aria-label="复测目录"></nav>
+<small id="storage">核对结果后自行打勾，进度保存在本机浏览器。</small>
+<button id="reset">清空本次勾选</button>
+</aside>
+<main>
+<p class="warn"><b>本轮复测发现接收稳定性问题。</b> 双核 300 轮和并发 HTTP 通过，三次不限速 iperf3 复测均在接收方向超时，可能需要复位。请先完成前五步，保存串口日志后再测吞吐。<a href="#help">查看现场与恢复方法</a></p>
+<details class="config">
+<summary>调整串口与仓库路径 · <span data-port>COM10</span></summary>
+<p class="muted">从板端仓库的 docs 目录打开时自动识别 Windows 路径。若单独下载，请填入包含 tools 和 out 的板端仓库绝对路径。留空时，请在该仓库根目录打开 PowerShell。</p>
+<div class="fields">
+<label>串口号<input id="port" value="COM10" pattern="[Cc][Oo][Mm][1-9][0-9]*" required></label>
+<label>板端仓库目录<input id="repo" spellcheck="false" placeholder="例如 D:\src\StarryOS-ESP32S31"></label>
+</div>
+<button id="apply">更新全部命令</button>
+</details>
+<section id="connect" data-title="接线与终端" data-check="串口、有线网卡和 WSL 路由正确">
+<h2><span class="num">01</span>接线，打开两个终端</h2>
+<ol>
+<li>用支持数据传输的 USB-C 线将电脑连接到板上标有 <b>UART</b> 的 Type-C 口。板子上电后，Windows 应识别 Silicon Labs CP210x。</li>
+<li>用网线把电脑千兆网口直连开发板的 <b>RJ45</b>。先接好网线再启动，观察两端链路灯。复测使用有线网络。</li>
+<li>打开两个 Windows Terminal 标签页。<b>A 保留 PowerShell</b>，用于串口采集和查看日志。<b>B 进入 WSL</b>，用于 HTTP、SSH 和 iperf3。标为“板端”的命令只发给板子。</li>
+</ol>
+<h3>A · 确认串口和电脑地址</h3>
+<pre data-env="A · Windows PowerShell">Get-CimInstance Win32_SerialPort | Select-Object DeviceID,Name
+Get-NetAdapter -Physical | Select-Object Name,Status,LinkSpeed
+Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias,IPAddress,PrefixLength</pre>
+<p class="pass">对照 CP210x 所在的 <b data-port>COM10</b>。有线网卡应为 Up、1 Gbps、<b>192.168.1.50 / 24</b>。串口号变化时，在页首更新命令。</p>
+<details><summary>有线网卡地址不对，如何配置？</summary>
+<pre data-env="A · Windows PowerShell · 打开网络连接">ncpa.cpl</pre>
+<p>记下原配置。右击直连板子的以太网适配器 → 属性 → Internet 协议版本 4 → 属性。填 IP <code>192.168.1.50</code>、掩码 <code>255.255.255.0</code>，网关和 DNS 留空。板子已配置 <code>192.168.1.51/24</code>，无需在板上执行 ifconfig。拆除直连后可恢复电脑原配置。</p>
+</details>
+<h3>B · 进入本机 Ubuntu</h3>
+<pre data-env="B · 从 Windows PowerShell 进入 WSL">wsl -d Ubuntu-22.04 --cd "~"</pre>
+<pre data-env="B · WSL Bash">whoami
+ip route get 192.168.1.51
+command -v curl ssh python3
+ls -l ~/starry-esp32s31/stage3-keys/{ssh_test,known_hosts}
+~/starry-esp32s31/iperf-3.17.1/src/iperf3 --version</pre>
+<p class="pass">验收电脑默认用户为 ljorjin，路由显示 <code>dev eth1 src 192.168.1.50</code>。网卡编号可以变化，关注有线源地址。确认文件存在，客户端显示 iperf 3.17.1。</p>
+<p class="note">如果 WLAN 也在 192.168.1.0/24 且路由选错，先临时断开 WLAN，再查路由。若 WSL 显示 NAT 地址，先用第 03 步检查实际连通性。换电脑或新克隆仓库时，请先看<a href="#repos">两仓库与本地产物</a>。</p>
+</section>
+<section id="boot" data-title="启动与硬件自检" data-check="双核、IPI、Cache、DMA、链路和中断均通过">
+<h2><span class="num">02</span>读取串口，核对启动自检</h2>
+<p>以下两种方式任选一种。A 的脚本在采集结束后释放串口。需要手动输入时，随后再打开 PuTTY。</p>
+<h3>完整复测 · 重启并抓取新日志</h3>
+<p class="warn">这条命令会复位板子，断开 SSH，清空临时文件并结束正在运行的压测。先关闭占用串口的 PuTTY 或串口监视器。只想检查在线服务时可用下方免重启方式。</p>
+<pre data-env="A · Windows PowerShell · 复位并采集约 20 秒" data-root>&amp; .\tools\serial_probe.ps1 -Port COM10 -Reset -Seconds 20 -Log .\out\manual-boot.log</pre>
+<pre data-env="A · Windows PowerShell · 筛选刚采集的结果" data-root>Select-String -Path .\out\manual-boot.log -Pattern 'smp =|Secondary CPU|s31-ipi|s31-dma|LINK UP|DMA rings|RX IRQ|loopback|s31-net|Welcome to|panic|fault' | ForEach-Object { $_.Line }</pre>
+<details><summary>免重启 · 检查当前进程，参考上次启动日志</summary>
+<pre data-env="A · Windows PowerShell · 当前板端" data-root>&amp; .\tools\serial_probe.ps1 -Port COM10 -Commands @('uname -a','ps') -BootWaitMs 300 -IntervalMs 1800 -TailMs 1500 -Log .\out\manual-live.log</pre>
+<pre data-env="A · Windows PowerShell · 仅查看本机历史记录" data-root>Select-String -Path .\out\net8.log -Pattern 'smp =|Secondary CPU|s31-ipi|s31-dma|LINK UP|DMA rings|RX IRQ|loopback|s31-net.*eth0|Welcome to' | ForEach-Object { $_.Line }</pre>
+<p>免重启可直接继续测试服务。只有重新采集了本次启动日志，才勾选本节。历史日志仅在原验收电脑的 out 目录中。</p>
+</details>
+<h3>逐项核对串口输出</h3>
+<table><thead><tr><th>检查项</th><th>通过标志</th></tr></thead><tbody>
+<tr><td>两个核</td><td><code>smp = 2</code> 和 <code>Secondary CPU 1 init OK</code></td></tr>
+<tr><td>双向核间中断</td><td><code>[s31-ipi] PASS cpu0-&gt;cpu1=64 cpu1-&gt;cpu0=64 expected=64</code></td></tr>
+<tr><td>PSRAM 缓存</td><td><code>PSRAM cache OK: wback + inv, wback_inv, 64-byte readback</code></td></tr>
+<tr><td>YT8531 链路</td><td><code>LINK UP: 1000 Mbps full duplex</code></td></tr>
+<tr><td>描述符环与中断</td><td><code>DMA rings in SRAM</code>、<code>RX IRQ 36</code> 且 completions 大于 0</td></tr>
+<tr><td>MAC 与网络栈</td><td><code>loopback OK: 64 bytes, full frame matches</code> 和 <code>[s31-net] eth0 192.168.1.51/24</code></td></tr>
+<tr><td>进入系统</td><td><code>Welcome to Starry OS on ESP32-S31</code>，随后出现 <code>/ #</code>，心跳编号递增。</td></tr>
+</tbody></table>
+<p class="muted">GMAC 从 56 KiB 片上 SRAM 池分配 16 个 RX、8 个 TX 描述符及缓冲区。PSRAM 自检独立验证 64 字节缓存行上的回写、失效和回写并失效。外部收发继续用 HTTP 和 iperf3 验证。</p>
+<details id="analysis"><summary>粘贴启动日志，自动查找标志</summary>
+<p class="muted">粘贴完整串口输出或筛选结果。检查在本页本地完成。缺少某行时请核对完整日志，手动确认后再勾选。</p>
+<textarea id="logs" rows="5" aria-label="串口启动日志" placeholder="在此粘贴串口输出…" spellcheck="false"></textarea>
+<ul id="checks" aria-live="polite"></ul>
+</details>
+<h3>进入板端 BusyBox 控制台</h3>
+<pre data-env="A · Windows PowerShell · 打开交互串口">&amp; "$env:ProgramFiles\PuTTY\putty.exe" -serial COM10 -sercfg 115200,8,n,1,N</pre>
+<p>在 PuTTY 按一次回车即可进入 <code>/ #</code>，串口直接提供 root shell。用鼠标右键粘贴，每次执行一条。心跳和内核日志可能穿插在回显中。需要记录现场时，右击 PuTTY 标题栏 → Change Settings → Session → Logging → All session output，选择日志文件并 Apply。没有 PuTTY 时可用支持 115200、8N1、无流控的串口终端。</p>
+<pre data-env="板端 · PuTTY 串口">uname -a</pre>
+<pre data-env="板端 · PuTTY 串口">ps</pre>
+<p class="pass">进程列表应包含 <code>httpd -f -p 80 -h /www</code> 和 <code>/tmp/dropbear</code>。<code>uname</code> 的 Linux 字样来自兼容接口，判断当前系统请看启动横幅和双核日志。</p>
+</section>
+<section id="http" data-title="HTTP 与回环" data-check="外部 HTTP 和板内回环正文正确">
+<h2><span class="num">03</span>访问板上的 HTTP 服务</h2>
+<p>电脑浏览器可直接打开 <a href="http://192.168.1.51/" target="_blank" rel="noopener noreferrer">http://192.168.1.51/</a>。在 B 终端运行下面的命令可同时看到状态码和正文。</p>
+<pre data-env="B · WSL Bash · 电脑到开发板">curl --noproxy '*' -sS -i --max-time 8 http://192.168.1.51/</pre>
+<p class="pass">首行包含 <b>200 OK</b>，正文是 <b>StarryOS ESP32-S31</b>。这一步经过网线、PHY、GMAC、DMA、axnet-ng 和板端 httpd。</p>
+<pre data-env="板端 · PuTTY 串口 · 本机回环">wget -T 4 -O - http://127.0.0.1/</pre>
+<p>回环应得到相同正文。若仅回环成功，检查电脑有线地址、路由和串口 LINK UP。若两边都失败，先用板端 ps 查看 httpd。</p>
+<details><summary>用 Windows 单独确认有线通路</summary>
+<pre data-env="A · Windows PowerShell">curl.exe --interface 192.168.1.50 --noproxy "*" -i --max-time 8 http://192.168.1.51/</pre>
+</details>
+</section>
+<section id="ssh" data-title="SSH 登录" data-check="公钥认证成功，远程命令有正确回显">
+<h2><span class="num">04</span>用 SSH 登录开发板</h2>
+<p>板端 Dropbear 监听 TCP 22，用户为 <b>root</b>，使用 Ed25519 公钥认证。验收电脑的 WSL 已保存配对的客户端私钥与板端主机身份记录，直接复制即可。</p>
+<h3>先验证一次登录和命令执行</h3>
+<pre data-env="B · WSL Bash · 执行后自动返回电脑">ssh -T -4 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=12 \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/starry-esp32s31/stage3-keys/known_hosts" \
+  -i "$HOME/starry-esp32s31/stage3-keys/ssh_test" root@192.168.1.51 'echo SSH_OK &amp;&amp; uname -a &amp;&amp; ps'</pre>
+<p class="pass">先看到 <code>SSH_OK</code> 和 <code>Linux starry 10.0.0 10.0.0 riscv32 GNU/Linux</code>，接着是板端进程列表。只有协议横幅时还需要完成认证检查。</p>
+<h3>保持登录，逐条输入命令</h3>
+<pre data-env="B · WSL Bash · 打开无伪终端的远程 shell">ssh -T -4 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=12 \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/starry-esp32s31/stage3-keys/known_hosts" \
+  -i "$HOME/starry-esp32s31/stage3-keys/ssh_test" root@192.168.1.51</pre>
+<p><code>-T</code> 使用普通输入输出流，连接后可能没有提示符。粘贴下面一条并回车，看到板端输出即可。需要命令行编辑和持续看日志时用 PuTTY 串口。</p>
+<pre data-env="板端 · B 中的 SSH 会话">echo ON_BOARD &amp;&amp; uname -a &amp;&amp; ps</pre>
+<pre data-env="板端 · B 中的 SSH 会话 · 退回 WSL">exit</pre>
+<details><summary>找不到密钥、主机身份变化或公钥被拒绝</summary>
+<p>先确认是生成当前根盘时的 WSL 用户。以下命令只显示公钥指纹。主机公钥与客户端公钥各自对应不同身份，两者的指纹通常不同。</p>
+<pre data-env="B · WSL Bash · 检查原验收环境">ssh-keygen -lf ~/starry-esp32s31/stage3-keys/ssh_test.pub
+ssh-keygen -F 192.168.1.51 -f ~/starry-esp32s31/stage3-keys/known_hosts -l
+db="$HOME/starry-esp32s31/stage3-tools/local/usr"
+LD_LIBRARY_PATH="$db/lib/x86_64-linux-gnu" "$db/bin/dropbearkey" -y -f ~/starry-esp32s31/stage3-keys/dropbear_ed25519_host_key | ssh-keygen -lf -</pre>
+<p>将 known_hosts 的主机指纹与最后一条输出的主机指纹核对。若文件缺失或指纹变化，先通过串口确认板子和镜像，再核对构建时保存的主机公钥。<code>Permission denied (publickey)</code> 时使用板上 authorized_keys 对应的原客户端私钥。缺少配对密钥时，可先用串口，再按<a href="../REPRODUCE.md">阶段三构建说明</a>把自己的公钥写入新根盘。</p>
+</details>
+</section>
+<section id="smp" data-title="双核并发压测" data-check="30 轮及 300 轮均通过，并发 HTTP 成功 10 次">
+<h2><span class="num">05</span>复测双核加速和并发稳定性</h2>
+<p>在板端串口逐条运行。先查定时唤醒，再做短测。等待 PASS 和 shell 返回后再启动长测。</p>
+<pre data-env="板端 · PuTTY 串口">sleep 1 &amp;&amp; echo TIMER_OK</pre>
+<pre data-env="板端 · PuTTY 串口 · 约 10 秒">smp_stress 30</pre>
+<p class="pass">先看到 <code>TIMER_OK</code>。短测应出现 <code>[smp] PASS rounds=30</code> 和 <code>checksum=89bec11a</code>。实测加速约 2.00 倍，耗时随负载浮动。</p>
+<h3>长测时同时访问 HTTP</h3>
+<pre data-env="板端 · PuTTY 串口 · 约 100 秒">smp_stress 300 &amp;&amp; echo STRESS_DONE</pre>
+<p>板端开始运行约 30 秒后，切到已经退出 SSH 的 B 终端，运行整段。观察串口心跳是否持续。</p>
+<pre data-env="B · WSL Bash · 在板端长测运行时执行">ok=0
+for i in {1..10}; do
+  if body=$(curl --noproxy '*' -fsS --max-time 4 http://192.168.1.51/) &amp;&amp; [ "$body" = 'StarryOS ESP32-S31' ]; then
+    ok=$((ok + 1))
+  fi
+  echo "HTTP $ok/$i"
+  sleep 1
+done</pre>
+<p class="pass">电脑最终显示 <code>HTTP 10/10</code>。板端出现 <code>[smp] PASS rounds=300</code>、<code>checksum=20c29d34</code>、<code>STRESS_DONE</code>，没有 panic 或重启。查看 speedup 是否明显高于 1。</p>
+<table><thead><tr><th>历史记录</th><th>串行</th><th>并行</th><th>加速</th></tr></thead>
+<tbody><tr><td>30 轮</td><td>6.202 s</td><td>3.098 s</td><td><strong>2.00×</strong></td></tr>
+<tr><td>300 轮</td><td>61.982 s</td><td>30.988 s</td><td><strong>2.00×</strong></td></tr></tbody></table>
+<p class="muted">同一工作量先在 CPU0 串行计算，再让 CPU0 和 CPU1 各算一条整数链。程序逐轮比对结果，并检查线程创建与回收、原子累加及互斥锁计数。加速比取串行计算时间除以并行计算时间。</p>
+</section>
+<section id="perf" data-title="双向吞吐" data-check="完成双向三轮测试并核对中位数">
+<h2><span class="num">06</span>测量 iperf3 双向吞吐</h2>
+<p>等双核压测结束后再运行。板端是服务端，电脑是客户端。每次上电后 HTTP 和 SSH 自动启动，iperf3 需要手动启动一次。</p>
+<pre data-env="板端 · PuTTY 串口 · 先查进程">ps</pre>
+<p>已有 <code>iperf3 -4 -s</code> 时跳过下一条。若没有，粘贴后按回车，等待监听 TCP 5201。</p>
+<pre data-env="板端 · PuTTY 串口 · 仅在服务未启动时执行">iperf3 -4 -s &amp;</pre>
+<h3>先限速检查连通性 · 每方向 5 秒</h3>
+<pre data-env="B · WSL Bash · 板端接收">timeout 15 ~/starry-esp32s31/iperf-3.17.1/src/iperf3 -4 -c 192.168.1.51 -P 1 -l 8192 -b 10M -t 5</pre>
+<pre data-env="B · WSL Bash · 板端发送">timeout 15 ~/starry-esp32s31/iperf-3.17.1/src/iperf3 -4 -c 192.168.1.51 -P 1 -l 8192 -b 10M -t 5 -R</pre>
+<p>默认电脑发送、板端接收。加 <code>-R</code> 后板端发送、电脑接收。看最后的 receiver 行和 iperf Done。本轮限速 10 Mbps 时实测接收 10.3、发送 9.92 Mbps。只想确认能否收发时可停在这里，保留正式吞吐项未勾选。</p>
+<h3 id="runs">正式对照 · 一次复制完成六次测量</h3>
+<p class="warn">不限速接收曾导致心跳和 HTTP 停止。请先开启串口日志，保存其他工作。若看到 timeout，请按<a href="#help">异常与恢复</a>处理。</p>
+<p>单流 TCP、IPv4、8 KiB、每次 10 秒。每方向各测三次，按接收端有效吞吐取中位数。脚本把 JSON 保存在 WSL 新建的临时目录，输出目录位置与各次速率。测 Linux 时重复同一段。</p>
+<pre data-env="B · WSL Bash · 整段复制，约 70 秒" id="bench">python3 - &lt;&lt;'PY'
+import json
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+client = Path.home() / "starry-esp32s31/iperf-3.17.1/src/iperf3"
+out = Path(tempfile.mkdtemp(prefix="s31-iperf-"))
+print("JSON:", out, flush=True)
+base = [str(client), "-4", "-c", "192.168.1.51", "-P", "1",
+        "-l", "8192", "-t", "10", "-J"]
+for direction, flags in [("RX", []), ("TX", ["-R"])]:
+    rates = []
+    for run in range(1, 4):
+        try:
+            result = subprocess.run(base + flags, capture_output=True,
+                                    text=True, timeout=35)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"{direction} {run}: timeout, check serial log")
+        (out / f"{direction}-{run}.json").write_text(result.stdout)
+        report = json.loads(result.stdout or "{}")
+        if result.returncode or "error" in report:
+            raise SystemExit(report.get("error") or result.stderr or "iperf3 failed")
+        rate = report["end"]["sum_received"]["bits_per_second"] / 1e6
+        rates.append(rate)
+        print(f"{direction} {run}: {rate:.2f} Mbps", flush=True)
+        time.sleep(2)
+    print(f"{direction} median: {statistics.median(rates):.2f} Mbps", flush=True)
+PY</pre>
+<p class="pass">看到 RX median 和 TX median，且六次流量都完成。观察串口 <code>[s31-net]</code> 的 irq、rx、tx 随流量增加，核对 <code>rxerr=0 txerr=0</code>。若提示 Connection refused，先查服务进程。若提示 busy，等待另一条流结束。</p>
+<h3>同板实测参考 · 2026-12-12</h3>
+<table><thead><tr><th>系统 / 板端方向</th><th>三次测量（Mbps）</th><th>中位数</th></tr></thead>
+<tbody>
+<tr><td>StarryOS 双核 · 收</td><td>61.42 / 57.06 / 58.03</td><td><strong>58.03</strong></td></tr>
+<tr><td>Linux 单核 · 收</td><td>88.58 / 89.21 / 86.17</td><td>88.58</td></tr>
+<tr><td>StarryOS 双核 · 发</td><td>44.93 / 45.02 / 45.03</td><td><strong>45.02</strong></td></tr>
+<tr><td>Linux 单核 · 发</td><td>33.05 / 33.53 / 33.21</td><td>33.21</td></tr>
+</tbody></table>
+<p>1 Gbps 是 PHY 协商速率。对比同板 Linux 7.3.7 厂商单核配置，StarryOS 接收低 34.5%，发送高 35.6%。两边的核数、协议栈和描述符数量有差异。板端 TCP_INFO 仍为占位实现，比较时取接收字节数与时间。</p>
+<p class="muted">六项勾选记录本次 StarryOS 手动复测。上表是已有基准。若要获得本次同板 Linux 的新数据，请继续下方可选步骤。</p>
+</section>
+<section id="linux" data-title="可选 · 同板 Linux">
+<h2>可选 · 在同一块板上重测 Linux</h2>
+<p>只检查现有 StarryOS 时可以跳过本节。需要自己的 Linux 对照数据时，先保存第 06 步的结果。</p>
+<details><summary>展开备份、切换镜像和恢复步骤（涉及写入 Flash）</summary>
+<p class="warn">仅适用于已装好阶段三最小 loader、双 hart OpenSBI 和原模组分区表的验收板。以下操作会断开服务、覆盖内核分区并重启。关闭 PuTTY 和其他串口程序。整个过程保持 USB 和网线连接。</p>
+<h3>一 · 先核对本机镜像和工具</h3>
+<pre data-env="A · Windows PowerShell · 只读" data-root>Get-Item .\out\Linux-baseline.bin,.\out\StarryOS_esp32s31_payload.bin | Select-Object Name,Length
+Get-FileHash .\out\Linux-baseline.bin,.\out\StarryOS_esp32s31_payload.bin | Format-List
+&amp; 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe' -m esptool --chip esp32s31 version</pre>
+<p>原验收电脑返回 esptool 5.7.0。下面是当时两份本地镜像的字节数与 SHA256。若有缺失或不符，先核对镜像来源与恢复包，再切换系统。重新生成主机密钥也会改变镜像哈希。</p>
+<p class="muted">Linux · 3,779,072 字节<br><code>6766B6A79FA826ABFA5B3A761246437D34881587138E89BABD9D27215DBC9803</code></p>
+<p class="muted">StarryOS · 4,190,208 字节<br><code>7B2885AE70B01C24F701C0671442F0A95B3E93EAE018882897D7A6294FCBF123</code></p>
+<h3>二 · 备份当前整片 Flash</h3>
+<pre data-env="A · Windows PowerShell · 读取 16 MiB" data-root>&amp; .\tools\flash_starry.ps1 -Action backup -Port COM10 -Python 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe'</pre>
+<p>确认显示 done、16,777,216 字节和 SHA256，记下 backups 下生成的文件路径。备份和网络镜像都含板端主机密钥，请保存在本机。</p>
+<h3>三 · 写入 Linux 基准镜像</h3>
+<pre data-env="A · Windows PowerShell · 写 Flash" data-root>&amp; .\tools\flash_starry.ps1 -Action flash -Port COM10 -Payload .\out\Linux-baseline.bin -Python 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe'</pre>
+<pre data-env="A · Windows PowerShell · 复位并检查 Linux" data-root>&amp; .\tools\serial_probe.ps1 -Port COM10 -Reset -Seconds 20 -Log .\out\retest-linux.log</pre>
+<p>确认有 <code>Linux version 7.3.7</code>、<code>1Gbps/Full</code> 和 <code>Server listening on 5201</code>。基准系统用单核设备树和内置 initramfs，iperf3 自动启动。回到<a href="#runs">第 06 步六次测量</a>，保持电脑、方向、网线和参数一致。记录新目录和两项中位数。</p>
+<h3>四 · 写回双核 StarryOS</h3>
+<pre data-env="A · Windows PowerShell · 写 Flash" data-root>&amp; .\tools\flash_starry.ps1 -Action flash -Port COM10 -Payload .\out\StarryOS_esp32s31_payload.bin -Python 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe'</pre>
+<p>出现 flash done 后，回到<a href="#boot">第 02 步</a>复位核对双核和自检，再验证 HTTP 与 SSH。若还需要测速，重新启动 iperf3 服务。这里显式指定本地双核 payload，仓库 prebuilt 目录保留的是阶段二单核版。</p>
+</details>
+</section>
+<section id="repos" data-title="两仓库与产物">
+<h2>两个仓库分别负责什么？</h2>
+<div class="cols">
+<article><h3>构建、部署与复测</h3>
+<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31">XiaoZi-Li/StarryOS-ESP32S31 ↗</a>
+<p>从上游固定版本应用基础补丁与阶段三增量，构建网络根盘、内核和 payload。这里提供 loader、串口、刷写、压测和 Linux 对照工具。本手册位于 docs/stage3-retest.html。</p>
+<p>阶段三实现 <code>224ec17</code> · SSH 复验 <code>26e76cd</code></p>
+<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31/blob/main/REPRODUCE.md#阶段三双核网络版">构建步骤</a>　<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31/blob/main/docs/known-issues.md">已知限制</a>
+</article>
+<article><h3>移植原理、代码与证据</h3>
+<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port">XiaoZi-Li/StarryOS-ESP32S31-port ↗</a>
+<p>记录双核唤醒、网络调试和验收过程。读实验 10 的 10.4 节了解引导链，第十一节查看 M6 最终版。源码快照按模块保存在 stage2-riscv32/patches 下。</p>
+<p>阶段三实现 <code>06d2e56</code> · SSH 复验 <code>a3e775f</code></p>
+<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/blob/main/stage2-riscv32/experiment-10-smp-hart0.md">实验 10</a>　<a href="https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/stage2-riscv32/patches/board-bringup">驱动与内核代码</a>
+</article>
+</div>
+<h3>从验收现象找到对应代码</h3>
+<ul>
+<li>板端仓库 <code>tools/serial_probe.ps1</code> 采集和发送串口命令，<code>tools/make_network_rootfs.sh</code> 配置 HTTP 与 SSH，<code>tools/smp_stress.c</code> 定义压测及校验。</li>
+<li>移植仓库 <code>stage2-riscv32/patches/board-bringup/kernel/src/</code> 中，<code>dma.rs</code> 管内存和缓存，<code>eth.rs</code> 管 GMAC、PHY 与描述符，<code>net_s31.rs</code> 接入网络栈，<code>ipi_test.rs</code> 验证双向 IPI。</li>
+<li>本机 WSL 内核源码在 <code>~/starry-esp32s31/StarryOS</code>。新克隆时按阶段三说明使用 <code>STAGE3=1</code>，配套双核引导链、网络根盘和自己的密钥。历史标签 <code>v0.1.1-bringup</code> 对应阶段二。</li>
+</ul>
+<details><summary>另建两个本地副本 · 仅新环境需要</summary>
+<pre data-env="Windows PowerShell · 在空的父目录执行">git clone https://github.com/XiaoZi-Li/StarryOS-ESP32S31.git
+git clone https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port.git</pre>
+<p>克隆后双击第一个仓库的 docs\stage3-retest.html。GitHub 页面展示 HTML 源码，保存原始文件后可离线使用。两仓库提供代码、脚本和文档。原机的 out 目录、工具链和配对密钥需要在本地准备。</p>
+</details>
+</section>
+<section id="help" data-title="异常与恢复">
+<h2>异常与恢复</h2>
+<p class="warn">追加复测时，第一组接收速率为 61.22、61.86 Mbps，第 3 次超时。第二组在首条接收流中停在 heartbeat 48。第三组先通过 300 轮双核压测（1.99×）和 HTTP 10/10，随后首条接收流停在 heartbeat 243。后两组最后的 rxerr 和 txerr 均为 0。三组均触发主机 35 秒超时，HTTP 随后不可用。原因待查。请保留失败记录，整组失败时不取中位数。</p>
+<ol>
+<li><b>无法打开 COM 口</b>　核对 CP210x 的设备号，关闭占用串口的程序。PuTTY 与采集脚本轮流使用。若 PowerShell 阻止本地脚本，先核对文件来源和本机执行策略。</li>
+<li><b>只有 100 Mbps 或没有 LINK UP</b>　确认直连网口支持千兆，换一根已知正常的四对线网线，先接好再从第 02 步重启自检。</li>
+<li><b>SSH 或 HTTP 超时</b>　先看板端心跳和 ps，再检查第 01 步的 WSL 路由和第 03 步的板内回环。SSH 提示密钥错误时，按第 04 步核对主机和用户两组密钥。</li>
+<li><b>测速中断或心跳停止</b>　记下方向、轮次、JSON 路径和末尾串口输出。若 PuTTY 仍打开，先保存终端内容并关闭，然后用下面命令保留现场。确认无响应后回到第 02 步复位。待服务恢复，重新启动板端 iperf3，再从第 06 步完整测量。</li>
+</ol>
+<pre data-env="A · Windows PowerShell · 只采集 15 秒，不复位" data-root>&amp; .\tools\serial_probe.ps1 -Port COM10 -Seconds 15 -Log ('.\out\incident-' + (Get-Date -Format yyyyMMdd-HHmmss) + '.log')</pre>
+<p class="muted">复测日期以你本次的记录为准。页面在本地处理勾选和日志，点击复制只会写入剪贴板。<a href="#top">返回顶部 ↑</a></p>
+</section>
+</main>
+</div>
+<div id="toast" role="status"></div>
+<noscript>请在浏览器中启用 JavaScript 以使用一键复制、日志检查和进度记录。手动复制 PowerShell 命令时请先进入板端仓库根目录。</noscript>
+<script>
+const get = id => document.getElementById(id);
+const sections = [...document.querySelectorAll('main section')];
+const steps = sections.filter(section => section.dataset.check);
+const nav = document.querySelector('nav');
+let toastTimer;
+function toast(message) {
+  clearTimeout(toastTimer);
+  get('toast').textContent = message;
+  toastTimer = setTimeout(() => get('toast').textContent = '', 2700);
+}
+async function copyCommand(button, code) {
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch {}
+    if (!copied) {
+      toast('已选中命令，请按 Ctrl+C 或长按复制');
+      return;
+    }
+    selection.removeAllRanges();
+  }
+  button.textContent = '已复制 ✓';
+  button.classList.add('ok');
+  setTimeout(() => {
+    button.textContent = '复制命令';
+    button.classList.remove('ok');
+  }, 1800);
+}
+const commands = [...document.querySelectorAll('pre[data-env]')];
+for (const pre of commands) {
+  pre.dataset.source = pre.textContent;
+  const block = document.createElement('div');
+  block.className = 'block';
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  const btn = document.createElement('button');
+  btn.textContent = '复制命令';
+  btn.addEventListener('click', () => copyCommand(btn, pre));
+  bar.append(pre.dataset.env, btn);
+  pre.replaceWith(block);
+  block.append(bar, pre);
+}
+function detectedRepo() {
+  if (location.protocol !== 'file:') return '';
+  const path = decodeURIComponent(location.pathname);
+  if (!/^\/[a-z]:\/.*\/docs\/stage3-retest\.html$/i.test(path)) return '';
+  return path.slice(1, path.toLowerCase().lastIndexOf('/docs/')).replaceAll('/', '\\');
+}
+const key = 'starry-s31-retest-v1';
+let previous = {};
+try { previous = JSON.parse(localStorage.getItem(key)) || {}; } catch {}
+get('port').value = previous.port || 'COM10';
+get('repo').value = previous.repo ?? detectedRepo();
+let port = 'COM10';
+let repo = '';
+function save() {
+  const passed = steps.filter(item => item.querySelector('input').checked).map(item => item.id);
+  try { localStorage.setItem(key, JSON.stringify({port, repo, passed})); }
+  catch { get('storage').textContent = '当前浏览器只在本次打开期间记录进度。'; }
+}
+function updateCommands() {
+  const path = get('repo').value.trim();
+  if (!get('port').reportValidity()) return false;
+  if (path && (!/^[A-Za-z]:[\\/]/.test(path) || /[\r\n"]/.test(path))) {
+    toast('请填写 Windows 绝对路径，无需带引号');
+    return false;
+  }
+  port = get('port').value.toUpperCase();
+  repo = path;
+  document.querySelectorAll('[data-port]').forEach(span => span.textContent = port);
+  const cd = "Set-Location -LiteralPath '" + repo.replaceAll("'", "''") + "' -ErrorAction Stop";
+  for (const pre of commands) {
+    const command = pre.dataset.source.replaceAll('COM10', port);
+    pre.textContent = repo && pre.hasAttribute('data-root')
+      ? "& {\n  " + cd + "\n  " + command.replaceAll('\n', '\n  ') + "\n}"
+      : command;
+  }
+  return true;
+}
+get('apply').onclick = () => {
+  if (!updateCommands()) return;
+  save();
+  toast('串口和仓库路径已更新');
+};
+updateCommands();
+function refresh() {
+  let completed = 0;
+  for (const section of steps) {
+    const passed = section.querySelector('input').checked;
+    section.classList.toggle('checked', passed);
+    const link = nav.querySelector('a[href="#' + section.id + '"]');
+    link.classList.toggle('done', passed);
+    link.firstChild.textContent = passed ? '✓' : section.querySelector('.num').textContent;
+    if (passed) completed++;
+  }
+  get('count').textContent = completed + ' / ' + steps.length;
+  document.querySelector('progress').value = completed;
+  get('jump').textContent = completed === steps.length ? '查看对照' : completed ? '继续复测' : '开始复测';
+  save();
+}
+sections.forEach((section, index) => {
+  const link = document.createElement('a');
+  link.href = '#' + section.id;
+  const marker = document.createElement('span');
+  marker.textContent = '·';
+  link.append(marker, section.dataset.title);
+  nav.append(link);
+  if (!section.dataset.check) return;
+  const foot = document.createElement('div');
+  foot.className = 'foot';
+  const label = document.createElement('label');
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.checked = previous.passed?.includes(section.id) || false;
+  check.onchange = refresh;
+  label.append(check, section.dataset.check);
+  const next = document.createElement('a');
+  next.href = '#' + sections[index + 1].id;
+  next.textContent = index + 1 < steps.length ? '下一步 →' : '可选对照 ↓';
+  foot.append(label, next);
+  section.append(foot);
+});
+refresh();
+get('reset').onclick = () => {
+  if (!confirm('清空本次复测的所有勾选？')) return;
+  steps.forEach(step => step.querySelector('input').checked = false);
+  refresh();
+};
+get('jump').onclick = () => {
+  const first = steps.find(step => !step.classList.contains('checked'));
+  (first || get('perf')).scrollIntoView();
+};
+function highlight() {
+  const current = sections.filter(el => el.getBoundingClientRect().top <= 110).pop() || sections[0];
+  for (const link of nav.children) link.classList.toggle('active', link.hash === '#' + current.id);
+}
+window.addEventListener('scroll', highlight, {passive:true});
+highlight();
+const signs = [
+  ['双核初始化', /smp\s*=\s*2\b/, /Secondary CPU 1 init OK/],
+  ['双向 IPI 64 次', /s31-ipi\] PASS cpu0->cpu1=64 cpu1->cpu0=64 expected=64/],
+  ['PSRAM 缓存行读回', /PSRAM cache OK: wback \+ inv, wback_inv, 64-byte readback/],
+  ['千兆全双工', /LINK UP: 1000 Mbps full duplex/],
+  ['SRAM 描述符与接收中断', /DMA rings in SRAM/, /RX IRQ 36:.*completions=[1-9]\d*/],
+  ['64 字节 MAC 回环', /loopback OK: 64 bytes, full frame matches/],
+  ['以太网接口', /s31-net\] eth0 192\.168\.1\.51\/24/],
+  ['StarryOS 启动横幅', /Welcome to Starry OS on ESP32-S31/]
+];
+get('logs').oninput = () => {
+  const log = get('logs').value;
+  get('checks').replaceChildren();
+  if (!log.trim()) return;
+  for (const [name, ...tests] of signs) {
+    const found = tests.every(test => test.test(log));
+    const li = document.createElement('li');
+    li.className = found ? 'hit' : 'miss';
+    li.textContent = (found ? '✓ 已找到　' : '？待核对　') + name;
+    get('checks').append(li);
+  }
+  if (/\bpanic(?:ked)?\b|page fault|(?:rx|tx)err=[1-9]/i.test(log)) {
+    const warning = document.createElement('li');
+    warning.className = 'miss';
+    warning.textContent = '发现异常关键词或收发错误，请检查原始日志。';
+    get('checks').prepend(warning);
+  }
+};
+get('print').onclick = () => window.print();
+let folded = [];
+window.addEventListener('beforeprint', () => {
+  folded = [...document.querySelectorAll('details:not([open])')];
+  folded.forEach(item => item.open = true);
+});
+window.addEventListener('afterprint', () => folded.forEach(item => item.open = false));
+</script>
+</body>
+</html>
