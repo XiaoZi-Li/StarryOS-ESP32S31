@@ -22,9 +22,12 @@ write_patch "$board/opensbi-core-smp.patch" -C "$sdk/external/opensbi" \
     --work-tree="$base/opensbi-build/src" diff HEAD -- firmware include lib
 write_patch "$board/opensbi-smp.patch" -C "$sdk" diff HEAD -- opensbi/platform/esp32s31/platform.c
 cp "$platform/axconfig.toml" "$dest/axplat-esp32s31/"
-cp "$platform"/src/{boot,power,irq,time}.rs "$dest/axplat-esp32s31/src/"
+cp "$platform"/src/{boot,power,irq,time,lib,diag}.rs "$dest/axplat-esp32s31/src/"
 mkdir -p "$board/kernel/src/syscall/net" "$board/kernel/src/config" "$board/axnet-ng/src/device"
 cp "$kernel/kernel/src/config/riscv32.rs" "$board/kernel/src/config/"
+mkdir -p "$board/kernel/src/mm" "$board/kernel/src/task"
+cp "$kernel/kernel/src/mm/mod.rs" "$board/kernel/src/mm/"
+cp "$kernel/kernel/src/task/user.rs" "$board/kernel/src/task/"
 mkdir -p "$board/axtask/src/future"
 cp "$kernel/patches/axtask/src/future/time.rs" "$board/axtask/src/future/"
 cp "$kernel"/kernel/src/{lib,board,dma,eth,ipi_test,net_s31}.rs "$board/kernel/src/"
@@ -48,11 +51,16 @@ trap 'rm -rf "$tmp"' EXIT
 export GIT_INDEX_FILE=$tmp/index
 git -C "$kernel" read-tree "$(awk '/^commit:/{print $2}' "$patches/UPSTREAM.txt")"
 git -C "$kernel" apply --cached --binary --whitespace=nowarn "$patches/esp32s31-port.patch"
-git -C "$kernel" add -N kernel/src/{dma,eth,ipi_test,net_s31}.rs
+git -C "$kernel" add -N kernel/src/{dma,eth,ipi_test,net_s31}.rs \
+    patches/axhal/src/diag.rs patches/axplat-esp32s31/src/diag.rs \
+    patches/axcpu/src/diag.rs
 write_patch "$patches/esp32s31-stage3.patch" -C "$kernel" diff --binary -- \
     Cargo.toml make/config.mk src/{main.rs,init-board.sh} kernel/Cargo.toml \
-    kernel/src/{lib,board,dma,eth,ipi_test,net_s31,config/riscv32,syscall/net/socket}.rs \
-    patches/axplat-esp32s31/{axconfig.toml,src/{boot,power,irq,time}.rs} \
+    kernel/src/{lib,board,dma,eth,ipi_test,net_s31,config/riscv32,syscall/net/socket,mm/mod,task/user}.rs \
+    patches/axplat-esp32s31/{axconfig.toml,src/{boot,power,irq,time,lib,diag}.rs} \
+    patches/axcpu/src/{lib,diag,riscv/trap}.rs \
     patches/axdriver/{Cargo.toml,src/{dummy,prelude}.rs} \
-    patches/axtask/src/future/time.rs \
+    patches/axhal/{Cargo.toml,src/{lib,diag}.rs} \
+    patches/axruntime/src/lib.rs \
+    patches/axtask/{src/api.rs,src/future/time.rs} \
     patches/axnet-ng/src/{lib,consts,tcp,router,listen_table,device/ethernet}.rs
