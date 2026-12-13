@@ -9,6 +9,8 @@
 `cat /proc/meminfo` 与 `free` 都能正常执行，但返回的是 pseudofs 的模板数据
 （例如 `MemTotal` 32 GB、`free` 的 total 为 0），不是板子的真实内存。
 偶发 `can't open '/proc/meminfo'`，重试通常成功；不影响系统。
+真实计数从 `/proc/meminfo2`（分配器统计）、`/proc/s31net`（收发帧/字节、
+网卡中断、空闲页、进程数）和 `/proc/s31json`（状态页 JSON）读取。
 
 ## 2. `df` 在 `/proc` 上报 Bad address
 

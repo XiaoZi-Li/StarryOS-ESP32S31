@@ -1,0 +1,5 @@
+#!/bin/sh
+# Live counters for the on-board dashboard. /proc/s31json is built by the kernel,
+# so a request only spawns this shell and one cat.
+printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+cat /proc/s31json

@@ -18,13 +18,14 @@ test -s "$host_key"
 unsquashfs -quiet -o 6356992 -d "$vendor" "$image" \
     bin/busybox lib/libc.so usr/sbin/dropbear usr/bin/iperf3 \
     usr/lib/libiperf.so.0.0.0 lib/libatomic.so.1.2.0
-mkdir -p "$root"/{bin,lib,root/.ssh,etc/dropbear,www}
-chmod 755 "$root"/{bin,lib,etc,www}
+mkdir -p "$root"/{bin,lib,root/.ssh,etc/dropbear,www/cgi-bin}
+chmod 755 "$root"/{bin,lib,etc,www,www/cgi-bin}
 install -m 600 "$public_key" "$root/root/.ssh/authorized_keys"
 install -m 600 "$host_key" "$root/etc/dropbear/dropbear_ed25519_host_key"
 printf '/bin/sh\n/bin/ash\n' > "$root/etc/shells"
-printf 'StarryOS ESP32-S31\n' > "$root/www/index.html"
-chmod 644 "$root"/{etc/shells,www/index.html}
+install -m 644 "$tools/web/index.html" "$root/www/index.html"
+install -m 755 "$tools/web/cgi-bin/status" "$root/www/cgi-bin/status"
+chmod 644 "$root/etc/shells"
 ln -s busybox "$root/bin/httpd"
 install -m 755 "$vendor/usr/bin/iperf3" "$root/bin/"
 install -m 755 "$vendor/usr/lib/libiperf.so.0.0.0" "$root/lib/libiperf.so.0"

@@ -1510,13 +1510,14 @@ index 8a9256f..fa4da47 100644
 +pub use exec_pages::{drain as sync_exec_pages_from_other_cpus, publish as publish_exec_page};
 diff --git a/kernel/src/net_s31.rs b/kernel/src/net_s31.rs
 new file mode 100644
-index 0000000..9ac0ff5
+index 0000000..34a0996
 --- /dev/null
 +++ b/kernel/src/net_s31.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,264 @@
 +//! Connect the S31 GMAC to the same axnet-ng service used by socket syscalls.
 +
 +use alloc::{boxed::Box, sync::Arc};
++use core::sync::atomic::{AtomicU32, Ordering};
 +use core::time::Duration;
 +
 +use axdriver::prelude::{
@@ -1526,6 +1527,69 @@ index 0000000..9ac0ff5
 +use axhal::time::monotonic_time;
 +
 +use crate::eth::{self, Eth};
++
++/// Frame counters for the on-board status page (`/proc/s31net`).
++pub struct NetStats {
++    rx_packets: AtomicU32,
++    tx_packets: AtomicU32,
++    rx_bytes: AtomicU32,
++    tx_bytes: AtomicU32,
++    tx_errors: AtomicU32,
++}
++
++impl NetStats {
++    const fn new() -> Self {
++        Self {
++            rx_packets: AtomicU32::new(0),
++            tx_packets: AtomicU32::new(0),
++            rx_bytes: AtomicU32::new(0),
++            tx_bytes: AtomicU32::new(0),
++            tx_errors: AtomicU32::new(0),
++        }
++    }
++
++    fn record_rx(&self, len: usize) {
++        self.rx_packets.fetch_add(1, Ordering::Relaxed);
++        self.rx_bytes.fetch_add(len as u32, Ordering::Relaxed);
++    }
++
++    fn record_tx(&self, len: usize) {
++        self.tx_packets.fetch_add(1, Ordering::Relaxed);
++        self.tx_bytes.fetch_add(len as u32, Ordering::Relaxed);
++    }
++}
++
++pub static NET_STATS: NetStats = NetStats::new();
++
++/// Key/value snapshot read by the web dashboard's CGI script.
++pub fn stats_snapshot() -> alloc::string::String {
++    alloc::format!(
++        "rx_packets={}\ntx_packets={}\nrx_bytes={}\ntx_bytes={}\ntx_errors={}\n\
++         irq={}\nfree_pages={}\nprocs={}\n",
++        NET_STATS.rx_packets.load(Ordering::Relaxed),
++        NET_STATS.tx_packets.load(Ordering::Relaxed),
++        NET_STATS.rx_bytes.load(Ordering::Relaxed),
++        NET_STATS.tx_bytes.load(Ordering::Relaxed),
++        NET_STATS.tx_errors.load(Ordering::Relaxed),
++        eth::rx_irq_count(),
++        axalloc::global_allocator().available_pages(),
++        crate::task::tasks().len(),
++    )
++}
++
++/// JSON fields for `/proc/s31json`.
++pub fn json_fields() -> alloc::string::String {
++    alloc::format!(
++        "\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\
++         \"tx_errors\":{},\"irq\":{}",
++        NET_STATS.rx_packets.load(Ordering::Relaxed),
++        NET_STATS.tx_packets.load(Ordering::Relaxed),
++        NET_STATS.rx_bytes.load(Ordering::Relaxed),
++        NET_STATS.tx_bytes.load(Ordering::Relaxed),
++        NET_STATS.tx_errors.load(Ordering::Relaxed),
++        eth::rx_irq_count(),
++    )
++}
 +
 +struct S31Nic {
 +    eth: Eth,
@@ -1631,6 +1695,7 @@ index 0000000..9ac0ff5
 +            .poll_rx(packet.raw_buf_mut())
 +            .ok_or(DevError::Again)?;
 +        packet.set_packet_len(len);
++        NET_STATS.record_rx(len);
 +        Ok(packet.into_buf_ptr())
 +    }
 +
@@ -1654,8 +1719,10 @@ index 0000000..9ac0ff5
 +        // The synchronous send copies into SRAM before this buffer is dropped.
 +        let packet = unsafe { NetBuf::from_buf_ptr(tx_buf) };
 +        if self.eth.send_frame(packet.packet()) {
++            NET_STATS.record_tx(packet.packet().len());
 +            Ok(())
 +        } else {
++            NET_STATS.tx_errors.fetch_add(1, Ordering::Relaxed);
 +            Err(DevError::Io)
 +        }
 +    }
@@ -1711,6 +1778,82 @@ index 0000000..9ac0ff5
 +        crate::net_diag::set_phase(3);
 +    }
 +}
+diff --git a/kernel/src/pseudofs/proc.rs b/kernel/src/pseudofs/proc.rs
+index 0f98846..cfe507d 100644
+--- a/kernel/src/pseudofs/proc.rs
++++ b/kernel/src/pseudofs/proc.rs
+@@ -356,6 +356,8 @@ impl SimpleDirOps for ProcFsHandler {
+     }
+ }
+ 
++static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
++
+ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+     let mut root = DirMapping::new();
+     root.add(
+@@ -375,6 +377,43 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+             Ok(format!("{:?}\n", allocator.usages()))
+         }),
+     );
++    root.add(
++        "uptime",
++        SimpleFile::new_regular(fs.clone(), || {
++            let ns = axhal::time::monotonic_time_nanos();
++            Ok(format!(
++                "{}.{:02} 0.00\n",
++                ns / 1_000_000_000,
++                (ns / 10_000_000) % 100
++            ))
++        }),
++    );
++    root.add(
++        "s31net",
++        SimpleFile::new_regular(fs.clone(), || Ok(crate::net_s31::stats_snapshot())),
++    );
++    root.add(
++        "s31json",
++        SimpleFile::new_regular(fs.clone(), || {
++            let ns = axhal::time::monotonic_time_nanos();
++            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
++            let instret = riscv::register::instret::read64();
++            #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
++            let instret = 0u64;
++            Ok(format!(
++                "{{\"uptime\":{}.{:02},\"free_pages\":{},\"procs\":{},\"ticks\":{},\
++                 \"instret\":{},\"mem\":\"{:?}\",{}}}\n",
++                ns / 1_000_000_000,
++                (ns / 10_000_000) % 100,
++                axalloc::global_allocator().available_pages(),
++                crate::task::tasks().len(),
++                TIMER_TICKS.load(Ordering::Relaxed),
++                instret,
++                axalloc::global_allocator().usages(),
++                crate::net_s31::json_fields(),
++            ))
++        }),
++    );
+     root.add(
+         "instret",
+         SimpleFile::new_regular(fs.clone(), || {
+@@ -389,16 +428,14 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+         }),
+     );
+     {
+-        static IRQ_CNT: AtomicUsize = AtomicUsize::new(0);
+-
+         axtask::register_timer_callback(|_| {
+-            IRQ_CNT.fetch_add(1, Ordering::Relaxed);
++            TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+         });
+ 
+         root.add(
+             "interrupts",
+             SimpleFile::new_regular(fs.clone(), || {
+-                Ok(format!("0: {}", IRQ_CNT.load(Ordering::Relaxed)))
++                Ok(format!("0: {}", TIMER_TICKS.load(Ordering::Relaxed)))
+             }),
+         );
+     }
 diff --git a/kernel/src/syscall/net/socket.rs b/kernel/src/syscall/net/socket.rs
 index 26a77fd..034df24 100644
 --- a/kernel/src/syscall/net/socket.rs

@@ -25,9 +25,10 @@ cp "$platform/axconfig.toml" "$dest/axplat-esp32s31/"
 cp "$platform"/src/{boot,power,irq,time,lib,diag}.rs "$dest/axplat-esp32s31/src/"
 mkdir -p "$board/kernel/src/syscall/net" "$board/kernel/src/config" "$board/axnet-ng/src/device"
 cp "$kernel/kernel/src/config/riscv32.rs" "$board/kernel/src/config/"
-mkdir -p "$board/kernel/src/mm" "$board/kernel/src/task"
+mkdir -p "$board/kernel/src/mm" "$board/kernel/src/task" "$board/kernel/src/pseudofs"
 cp "$kernel/kernel/src/mm/mod.rs" "$board/kernel/src/mm/"
 cp "$kernel/kernel/src/task/user.rs" "$board/kernel/src/task/"
+cp "$kernel/kernel/src/pseudofs/proc.rs" "$board/kernel/src/pseudofs/"
 mkdir -p "$board/axtask/src/future"
 cp "$kernel/patches/axtask/src/future/time.rs" "$board/axtask/src/future/"
 cp "$kernel"/kernel/src/{lib,board,dma,eth,ipi_test,net_s31}.rs "$board/kernel/src/"
@@ -56,7 +57,7 @@ git -C "$kernel" add -N kernel/src/{dma,eth,ipi_test,net_s31}.rs \
     patches/axcpu/src/diag.rs
 write_patch "$patches/esp32s31-stage3.patch" -C "$kernel" diff --binary -- \
     Cargo.toml make/config.mk src/{main.rs,init-board.sh} kernel/Cargo.toml \
-    kernel/src/{lib,board,dma,eth,ipi_test,net_s31,config/riscv32,syscall/net/socket,mm/mod,task/user}.rs \
+    kernel/src/{lib,board,dma,eth,ipi_test,net_s31,config/riscv32,syscall/net/socket,mm/mod,task/user,pseudofs/proc}.rs \
     patches/axplat-esp32s31/{axconfig.toml,src/{boot,power,irq,time,lib,diag}.rs} \
     patches/axcpu/src/{lib,diag,riscv/trap}.rs \
     patches/axdriver/{Cargo.toml,src/{dummy,prelude}.rs} \

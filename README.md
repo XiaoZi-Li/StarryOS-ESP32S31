@@ -19,9 +19,14 @@
 串口按回车进入 BusyBox。HTTP 80 和公钥 SSH 22 自动启动，iperf3 在板端用
 `iperf3 -4 -s &` 启动。网络根盘、主机密钥和配套 payload 在本地生成。
 
+打开 `http://192.168.1.51/` 是板载状态页：显示开机时间、空闲内存、进程数、
+收发帧/字节、网卡中断和分配器统计，每 2 秒通过 `/cgi-bin/status` 拉取一次
+`/proc/s31json`。页面与 CGI 源文件在 `tools/web/`，由
+`tools/make_network_rootfs.sh` 打进根盘。
+
 **验收状态**：千兆全双工、DMA/cache 自检、双向 IPI、HTTP、SSH 和 300 轮双核压测均有真机通过记录。
-单流 TCP 收 / 发中位数 58.03 / 45.02 Mbps。追加复测中出现接收超时伴随串口停顿，
-持续运行稳定性仍待排查。详见[实测与限制](docs/known-issues.md)。
+不限速单流接收 67.28 Mbps、发送 45.99 Mbps（3/3 通过）；接收停顿的根因已定位到
+副核 CLIC 停投，并做了缓解，但仍偶发。详见[实测与限制](docs/known-issues.md)。
 
 ## 阶段二 · 单核预编译版
 
