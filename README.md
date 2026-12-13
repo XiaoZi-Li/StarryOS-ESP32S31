@@ -23,9 +23,9 @@ SSH 登录会显示欢迎横幅，提示符为 `root@starry:~#`；`ssh root@… 
 `motd`、`profile`、`login-shell` 提供。
 
 打开 `http://192.168.1.51/` 是板载状态页：显示开机时间、空闲内存、进程数、
-收发帧/字节、网卡中断和分配器统计，每 2 秒通过 `/cgi-bin/status` 拉取一次
-`/proc/s31json`。页面与 CGI 源文件在 `tools/web/`，由
-`tools/make_network_rootfs.sh` 打进根盘。
+收发帧/字节、网卡中断和分配器统计，每 30 秒通过 `/cgi-bin/status` 拉取一次
+`/proc/s31json`（页面隐藏时暂停，也可手动刷新）。页面与 CGI 源文件在
+`tools/web/`，由 `tools/make_network_rootfs.sh` 打进根盘。
 
 **验收状态**：千兆全双工、DMA/cache 自检、双向 IPI、HTTP、SSH 和 300 轮双核压测均有真机通过记录。
 不限速单流接收 67.28 Mbps、发送 45.99 Mbps（3/3 通过）；接收停顿的根因已定位到

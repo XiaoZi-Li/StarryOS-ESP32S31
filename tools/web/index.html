@@ -87,7 +87,8 @@
   </div>
 
   <footer>
-    页面每 2 秒通过 CGI 读取一次板端计数；<a href="/cgi-bin/status">查看原始 JSON</a>。
+    页面每 30 秒通过 CGI 读取一次板端计数（页面隐藏时暂停），也可点
+    <a href="#" id="refresh">立即刷新</a> 或查看 <a href="/cgi-bin/status">原始 JSON</a>。
     <span id="updated"></span>
   </footer>
 </div>
@@ -119,7 +120,7 @@ async function poll() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     last = d;
-    $("state").innerHTML = '<span class="dot"></span>在线 · 2 秒刷新';
+    $("state").innerHTML = '<span class="dot"></span>在线 · 30 秒刷新';
     $("uptime").textContent = fmtUptime(d.uptime);
     $("freemem").textContent = ((Number(d.free_pages) || 0) * 4).toLocaleString();
     $("procs").textContent = d.procs ?? "--";
@@ -144,8 +145,20 @@ async function poll() {
     $("state").innerHTML = '<span class="dot bad"></span>CGI 不可用：' + e.message;
   }
 }
+let timer = null;
+function schedule() {
+  if (timer) clearInterval(timer);
+  timer = setInterval(() => { if (!document.hidden) poll(); }, 30000);
+}
+document.getElementById("refresh").addEventListener("click", (e) => {
+  e.preventDefault();
+  poll();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) poll();
+});
 poll();
-setInterval(poll, 2000);
+schedule();
 setInterval(() => { $("live").textContent = new Date().toLocaleTimeString(); }, 1000);
 </script>
 </body>
