@@ -1,0 +1,14 @@
+#!/bin/sh
+# Login shell for Dropbear: set a user@host:path prompt and hand over to the
+# BusyBox interactive shell. `ssh host cmd` keeps working.
+if [ "$1" = "-c" ]; then
+    exec /bin/sh "$@"
+fi
+
+export HOME=/root
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PS1='\u@starry:\w\$ '
+
+# The banner comes from /etc/profile once the interactive shell is ready,
+# which avoids dropped characters while the pty is still being set up.
+exec /bin/sh -i

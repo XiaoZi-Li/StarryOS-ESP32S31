@@ -1,0 +1,5 @@
+# Read by login shells; the SSH wrapper sources the same settings.
+export PS1='\u@starry:\w\$ '
+case "$-" in
+    *i*) [ -f /etc/motd ] && cat /etc/motd ;;
+esac
