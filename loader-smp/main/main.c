@@ -22,6 +22,7 @@
 #include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_err.h"
+#include "esp_flash.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_psram.h"
@@ -65,6 +66,20 @@
 
 #define S31_LINUX_PARTITION_SUBTYPE 0x40
 
+/*
+ * The stock `linux` partition is only 4 MiB and starts at flash 0x210000.
+ * The full-featured 32-bit StarryOS image (kernel slot + ext2 root filesystem
+ * + size manifest) needs ~11 MiB, so the loader reads a fixed flash window and
+ * ignores the partition table for the payload. The window ends at 0xB10000,
+ * below the vendor `data` partition at 0xE10000.
+ *
+ *   flash 0x210000 + 0x000000  kernel flat binary, padded to 9 MiB
+ *   flash 0x210000 + 0x900000  ext2 root filesystem (0x1FF000 bytes)
+ *   flash 0x210000 + 0xAFFFF4  12-byte size/CRC32 manifest
+ */
+#define PAYLOAD_FLASH_OFFSET    0x210000U
+#define PAYLOAD_WINDOW_SIZE     0x00B00000U
+#define ROOTFS_PSRAM_OFFSET     0x00900000U
 SOC_RESERVE_MEMORY_REGION(LINUX_SRAM_ADDR,
                           LINUX_SRAM_ADDR + LINUX_SRAM_SIZE,
                           linux_dma_pool);
@@ -297,45 +312,122 @@ static bool read_partition(const esp_partition_t *part, uint32_t addr,
     return err == ESP_OK;
 }
 
-static bool load_kernel_partition(void)
+/* Copy a raw flash window into PSRAM in bounded chunks: one large
+ * esp_flash_read into PSRAM does not survive the cache-disabled path. */
+#define FLASH_READ_CHUNK 0x10000U
+
+static bool read_flash(uint32_t offset, void *buffer, size_t size)
 {
-    const esp_partition_t *part = find_partition("linux");
+    uint8_t *dst = (uint8_t *)buffer;
+
+    for (size_t done = 0; done < size; done += FLASH_READ_CHUNK) {
+        size_t chunk = size - done;
+        esp_err_t err;
+
+        if (chunk > FLASH_READ_CHUNK) {
+            chunk = FLASH_READ_CHUNK;
+        }
+        err = esp_flash_read(esp_flash_default_chip, dst + done, offset + done,
+                             chunk);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "flash read at 0x%08" PRIx32 " failed: %s",
+                     offset + (uint32_t)done, esp_err_to_name(err));
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool load_kernel_payload(void)
+{
     struct kernel_size_manifest manifest;
+    const uint32_t manifest_offset =
+        PAYLOAD_FLASH_OFFSET + PAYLOAD_WINDOW_SIZE - sizeof(manifest);
     uint64_t memory_size;
     uint32_t image_size;
     size_t psram_size;
-    esp_err_t err;
     uint32_t magic2;
 
-    if (!part) {
-        return false;
-    }
-
-    err = esp_partition_read(part, part->size - sizeof(manifest),
-                             &manifest, sizeof(manifest));
-    if (err != ESP_OK || manifest.magic != KERNEL_SIZE_MAGIC ||
+    if (!read_flash(manifest_offset, &manifest, sizeof(manifest)) ||
+        manifest.magic != KERNEL_SIZE_MAGIC ||
         manifest.image_size < KERNEL_MAGIC2_OFFSET + sizeof(uint32_t) ||
-        manifest.image_size > part->size - sizeof(manifest)) {
+        manifest.image_size > PAYLOAD_WINDOW_SIZE - sizeof(manifest)) {
         ESP_LOGE(TAG, "invalid kernel size manifest");
         return false;
     }
     image_size = manifest.image_size;
 
     psram_size = esp_psram_get_size();
-    if (KERNEL_LOAD_ADDR + image_size > PSRAM_BASE + psram_size) {
-        ESP_LOGE(TAG, "kernel range exceeds PSRAM size 0x%08x",
-                 (unsigned)psram_size);
+    if (KERNEL_LOAD_ADDR + image_size > PSRAM_BASE + psram_size ||
+        KERNEL_LOAD_ADDR + image_size > FW_PSRAM_HEAP_ADDR) {
+        ESP_LOGE(TAG, "payload range 0x%08" PRIx32
+                      " exceeds usable PSRAM 0x%08x",
+                 image_size, (unsigned)psram_size);
         return false;
     }
 
-    if (!read_partition(part, KERNEL_LOAD_ADDR, image_size)) {
+    if (!read_flash(PAYLOAD_FLASH_OFFSET, (void *)KERNEL_LOAD_ADDR,
+                    image_size)) {
         return false;
     }
 
-    if (esp_rom_crc32_le(0, (const uint8_t *)KERNEL_LOAD_ADDR, image_size) !=
-        manifest.image_crc32) {
-        ESP_LOGE(TAG, "kernel image CRC mismatch");
-        return false;
+    /* The PSRAM write-back path has an erratum: dirty lines can still be in
+     * flight when the copy returns, so verify only after two writebacks. */
+    flush_l1_cache_before_handoff();
+    flush_l1_cache_before_handoff();
+
+    {
+        uint32_t actual_crc =
+            esp_rom_crc32_le(0, (const uint8_t *)KERNEL_LOAD_ADDR, image_size);
+        if (actual_crc != manifest.image_crc32) {
+            const volatile uint32_t *head =
+                (const volatile uint32_t *)KERNEL_LOAD_ADDR;
+            ESP_LOGE(TAG, "kernel image CRC mismatch: expected 0x%08" PRIx32
+                          " actual 0x%08" PRIx32,
+                     manifest.image_crc32, actual_crc);
+            ESP_LOGE(TAG, "head: %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+                          " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+                          " %08" PRIx32 " %08" PRIx32,
+                     head[0], head[1], head[2], head[3], head[4], head[5],
+                     head[6], head[7]);
+            for (uint32_t off = 0; off < image_size; off += 0x100000U) {
+                uint32_t chunk = image_size - off;
+                if (chunk > 0x100000U) {
+                    chunk = 0x100000U;
+                }
+                ESP_LOGW(TAG, "crc[%02" PRIx32 "]=%08" PRIx32, off >> 20,
+                         esp_rom_crc32_le(0,
+                                          (const uint8_t *)KERNEL_LOAD_ADDR + off,
+                                          chunk));
+            }
+            for (uint32_t off = 0x800000U;
+                 off < 0x900000U && off < image_size;
+                 off += FLASH_READ_CHUNK) {
+                uint32_t chunk = image_size - off;
+                if (chunk > FLASH_READ_CHUNK) {
+                    chunk = FLASH_READ_CHUNK;
+                }
+                ESP_LOGW(TAG, "sub[%03" PRIx32 "]=%08" PRIx32, off >> 16,
+                         esp_rom_crc32_le(0,
+                                          (const uint8_t *)KERNEL_LOAD_ADDR + off,
+                                          chunk));
+            }
+            ESP_LOGW(TAG, "mb8a=%08" PRIx32,
+                     esp_rom_crc32_le(0, (const uint8_t *)KERNEL_LOAD_ADDR + 0x800000U, 0x100000U));
+            {
+                uint32_t acc = 0;
+                for (uint32_t off = 0; off < 0x100000U; off += FLASH_READ_CHUNK) {
+                    acc = esp_rom_crc32_le(acc,
+                                           (const uint8_t *)KERNEL_LOAD_ADDR + 0x800000U + off,
+                                           FLASH_READ_CHUNK);
+                }
+                ESP_LOGW(TAG, "mb8chain=%08" PRIx32, acc);
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            ESP_LOGW(TAG, "mb8b=%08" PRIx32,
+                     esp_rom_crc32_le(0, (const uint8_t *)KERNEL_LOAD_ADDR + 0x800000U, 0x100000U));
+            return false;
+        }
     }
 
     magic2 = *(const volatile uint32_t *)(KERNEL_LOAD_ADDR + KERNEL_MAGIC2_OFFSET);
@@ -349,16 +441,21 @@ static bool load_kernel_partition(void)
     memcpy(&memory_size,
            (const void *)(KERNEL_LOAD_ADDR + KERNEL_IMAGE_SIZE_OFFSET),
            sizeof(memory_size));
-    if (memory_size < image_size ||
+    /* The header only describes the kernel itself; the appended root
+     * filesystem is part of image_size but not of the kernel footprint. */
+    if (memory_size < KERNEL_MAGIC2_OFFSET + sizeof(uint32_t) ||
         KERNEL_LOAD_ADDR + memory_size > FW_PSRAM_HEAP_ADDR) {
         ESP_LOGE(TAG, "invalid kernel memory size 0x%08" PRIx32,
                  (uint32_t)memory_size);
         return false;
     }
 
-    ESP_LOGI(TAG, "kernel copied: flash=0x%08" PRIx32 " file=0x%08" PRIx32
-                  " memory=0x%08" PRIx32 " psram=0x%08" PRIx32,
-             part->address, image_size, (uint32_t)memory_size,
+    ESP_LOGI(TAG, "payload copied: flash=0x%08" PRIx32 " file=0x%08" PRIx32
+                  " memory=0x%08" PRIx32 " rootfs=0x%08" PRIx32
+                  " psram=0x%08" PRIx32,
+             (uint32_t)PAYLOAD_FLASH_OFFSET, image_size,
+             (uint32_t)memory_size,
+             (uint32_t)(KERNEL_LOAD_ADDR + ROOTFS_PSRAM_OFFSET),
              (uint32_t)KERNEL_LOAD_ADDR);
     return true;
 }
@@ -412,7 +509,7 @@ void app_main(void)
         restart_after_error();
     }
 
-    if (!load_opensbi_partition() || !load_kernel_partition()) {
+    if (!load_opensbi_partition() || !load_kernel_payload()) {
         restart_after_error();
     }
 

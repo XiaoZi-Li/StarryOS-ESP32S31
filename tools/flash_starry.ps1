@@ -2,14 +2,17 @@
 #
 #   .\flash_starry.ps1 -Action backup     read the full 16 MiB flash to .\backups
 #   .\flash_starry.ps1 -Action flash      write the StarryOS payload into the
-#                                         `linux` partition (0x210000) and the
-#                                         size/CRC manifest (0x60FFF4)
+#                                         fixed loader window (0x210000) and the
+#                                         size/CRC manifest (0xD0FFF4)
 #   .\flash_starry.ps1 -Action restore    write the latest full backup back
 #   .\flash_starry.ps1 -Action erase      erase the whole flash (danger)
 #
 # Requires: python with esptool (`python -m esptool version` must work).
 # The flash already contains the vendor ESP-IDF loader / OpenSBI / partition
-# table. This script only overwrites the `linux` partition.
+# table. The payload window is read by our loader (loader-smp) with raw flash
+# reads, so it is independent of the vendor 4 MiB `linux` partition. Writing
+# it overwrites the vendor rootfs partition; restore from a backup to get the
+# vendor Linux image back.
 
 param(
   [ValidateSet('flash', 'backup', 'restore', 'erase')]
@@ -41,7 +44,7 @@ switch ($Action) {
   'flash' {
     if (-not (Test-Path $Payload)) { throw "payload not found: $Payload" }
     $size = (Get-Item $Payload).Length
-    if ($size -le 0x200000 -or $size -gt 0x400000) {
+    if ($size -le 0x200000 -or $size -gt 0xAFF000) {
       throw ("unexpected payload size 0x{0:X}; build it with tools/make_payload.sh" -f $size)
     }
 
@@ -51,8 +54,8 @@ switch ($Action) {
     & $Python (Join-Path $PSScriptRoot 's31_manifest.py') $Payload $manifest
     if ($LASTEXITCODE -ne 0) { throw 'failed to generate the size/CRC manifest' }
 
-    Write-Host "writing $size bytes to the linux partition (0x210000)" -ForegroundColor Cyan
-    Invoke-Esptool @('write-flash', '0x210000', $Payload, '0x60FFF4', $manifest)
+    Write-Host "writing $size bytes to the loader window (0x210000)" -ForegroundColor Cyan
+    Invoke-Esptool @('write-flash', '0x210000', $Payload, '0xD0FFF4', $manifest)
     Remove-Item $manifest -Force
     Write-Host 'flash done. open the serial console at 115200 8N1 and press RESET.' -ForegroundColor Green
   }
