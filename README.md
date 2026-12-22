@@ -3,6 +3,15 @@
 把 [StarryOS](https://github.com/Starry-OS/StarryOS) 移植到 **ESP32-S31-Function-CoreBoard-1**
 （RV32IMAC、Sv32、16 MB PSRAM、CLIC）的**完整可复现路线**。
 
+## 2026-12-22 · tgoskits 移植进度
+
+新基线的 [源码补丁与还原步骤](patches/tgoskits/README.md) 已单独存档。
+**116** 在实板上通过默认 UART 中断、BusyBox shell 和子进程回收复测，双核压测仍偶发 `SIGILL`。
+**117** 改动了可执行页的缓存同步，仅构建通过，尚未刷板。
+详见[故障定位与复测数据](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits)。
+
+下文的阶段三网络成绩和阶段二预编译镜像均属于原 StarryOS 基线。两条路线使用不同的引导布局，请分别使用各自的补丁和工具。
+
 ## 阶段三 · 双核网络版
 
 **板子已经刷好时**，下载或克隆后双击 [docs/stage3-retest.html](docs/stage3-retest.html)。

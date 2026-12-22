@@ -1,0 +1,1823 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c5d480d74f8ec92527161c1cdd5d3cf93ce621b2..3b0a9ee897ab04625f91294f105123e82b472626 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8336,6 +8336,7 @@ dependencies = [
+  "axbuild",
+  "axplat-dyn",
+  "clap",
++ "portable-atomic",
+  "starry-kernel",
+  "tokio",
+ ]
+diff --git a/components/axcpu/src/arch/riscv64/cache.rs b/components/axcpu/src/arch/riscv64/cache.rs
+index b87cfed628ebeab61fabd13b8a05f4a48ee7548a..f60aa778e8dfba08fa96c11bfb8062f917dc88bd 100644
+--- a/components/axcpu/src/arch/riscv64/cache.rs
++++ b/components/axcpu/src/arch/riscv64/cache.rs
+@@ -15,7 +15,7 @@ pub use super::asm::flush_icache_all;
+ pub unsafe fn clean_dcache_range_to_pou(_range: crate::cache::CacheRange) {}
+ 
+ /// T-Head physical-address data-cache operation.
+-#[cfg(feature = "riscv-thead-mae")]
++#[cfg(all(target_arch = "riscv64", feature = "riscv-thead-mae"))]
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum TheadDataCacheOperation {
+     /// Writes dirty data back without discarding the line.
+@@ -31,7 +31,7 @@ pub enum TheadDataCacheOperation {
+ /// Execute on a CPU implementing the T-Head cache instructions and 64-byte
+ /// lines. The caller owns every intersecting physical line and must exclude
+ /// conflicting CPU/device writes until the operation completes.
+-#[cfg(feature = "riscv-thead-mae")]
++#[cfg(all(target_arch = "riscv64", feature = "riscv-thead-mae"))]
+ pub unsafe fn maintain_thead_dcache(
+     operation: TheadDataCacheOperation,
+     range: crate::cache::PhysicalCacheRange,
+diff --git a/components/axcpu/src/arch/riscv64/trap.S b/components/axcpu/src/arch/riscv64/trap.S
+index a795d893f09aef927308068f98def9fef3b17fee..7d9a95331cc94ce4296eb798032b656664a2e386 100644
+--- a/components/axcpu/src/arch/riscv64/trap.S
++++ b/components/axcpu/src/arch/riscv64/trap.S
+@@ -15,31 +15,6 @@ trap_vector_base:
+     csrw    sscratch, zero
+     REG_S   t0, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
+     REG_S   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
+-    REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
+-    // DIAG: record interrupted sepc/scause/sp/sstatus before any stack use.
+-    .option push
+-    .option norelax
+-    lla     t0, __axcpu_trap_ring
+-    .option pop
+-    lw      t1, 0(t0)
+-    andi    t1, t1, 63
+-    slli    t1, t1, 4
+-    add     t0, t0, t1
+-    addi    t0, t0, 4
+-    csrr    t1, sepc
+-    sw      t1, 0(t0)
+-    csrr    t1, scause
+-    sw      t1, 4(t0)
+-    sw      sp, 8(t0)
+-    csrr    t1, sstatus
+-    sw      t1, 12(t0)
+-    .option push
+-    .option norelax
+-    lla     t0, __axcpu_trap_ring
+-    .option pop
+-    lw      t1, 0(t0)
+-    addi    t1, t1, 1
+-    sw      t1, 0(t0)
+     addi    sp, sp, -{trapframe_size}
+     // PUSH_GENERAL_REGS deliberately skips architectural x0. Initialize that
+     // storage before Rust borrows RawTrapFrame as a complete typed value.
+@@ -77,6 +52,24 @@ trap_vector_base:
+     STR     t1, sp, 32          // tf.sepc
+     STR     t2, sp, 33          // tf.sstatus
+ 
++    .if XLENB == 4
++    // ESP32-S31 CLIC raises the hart's interrupt level until an IRQ
++    // sret. Pop it before Rust may schedule or resume a kernel task.
++    // Keep the cause ID for dispatch and the original SPP in t2.
++    csrr    t0, scause
++    bgez    t0, .Lclic_ready
++    li      t1, 0xff << 16
++    csrc    scause, t1          // SPIL = base level, preserve interrupt bit
++    li      t1, 1 << 5
++    csrc    sstatus, t1         // SPIE = 0, keep SIE clear across sret
++    li      t1, 1 << 8
++    csrs    sstatus, t1         // SPP = supervisor
++    lla     t1, .Lclic_ready
++    csrw    sepc, t1
++    sret
++.Lclic_ready:
++    .endif
++
+     // Kernel Rust always sees the psABI global pointer, trusted kernel tp, and
+     // canonical sscratch=0.
+     csrw    sscratch, zero
+@@ -144,29 +137,6 @@ enter_user:
+ .Ltrap_return:
+     LDR     t0, sp, 32
+     LDR     t1, sp, 33
+-    // DIAG: record trap return (restored sepc, sentinel, restored sp, sstatus).
+-    .option push
+-    .option norelax
+-    lla     t2, __axcpu_trap_ring
+-    .option pop
+-    lw      t3, 0(t2)
+-    andi    t3, t3, 63
+-    slli    t3, t3, 4
+-    add     t2, t2, t3
+-    addi    t2, t2, 4
+-    sw      t0, 0(t2)
+-    li      t3, -1
+-    sw      t3, 4(t2)
+-    lw      t3, 8(sp)
+-    sw      t3, 8(t2)
+-    sw      t1, 12(t2)
+-    .option push
+-    .option norelax
+-    lla     t2, __axcpu_trap_ring
+-    .option pop
+-    lw      t3, 0(t2)
+-    addi    t3, t3, 1
+-    sw      t3, 0(t2)
+     csrw    sepc, t0
+     csrw    sstatus, t1
+ 
+@@ -183,10 +153,3 @@ enter_user:
+ .Lrestore_context_done:
+     LDR     sp, sp, 2
+     sret
+-
+-.section .bss.trap_dbg, "aw", @nobits
+-.balign 4
+-.global __axcpu_trap_ring
+-__axcpu_trap_ring:
+-    .space 4 + 64 * 16
+-.text
+diff --git a/components/axcpu/src/arch/riscv64/trap.rs b/components/axcpu/src/arch/riscv64/trap.rs
+index 66fa80e08a2fe23dd731f342908ab4b05cc8c186..71aaaa32ab39ee4fe4bba58b8682398bb53f7cd9 100644
+--- a/components/axcpu/src/arch/riscv64/trap.rs
++++ b/components/axcpu/src/arch/riscv64/trap.rs
+@@ -1,15 +1,13 @@
+ use core::mem::size_of;
+ 
+-#[cfg(feature = "fp-simd")]
+-use riscv::register::sstatus;
+-#[cfg_attr(target_arch = "riscv32", allow(unused_imports))]
+-use riscv::{
+-    interrupt::{
+-        Trap,
+-        supervisor::{Exception as E, Interrupt as I},
+-    },
+-    register::{scause, stval},
++#[cfg(target_arch = "riscv64")]
++use riscv::interrupt::{
++    Trap,
++    supervisor::{Exception as E, Interrupt as I},
+ };
++#[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
++use riscv::register::sstatus;
++use riscv::register::{scause, stval};
+ 
+ #[cfg(kernel_tls)]
+ use super::local_state::{CPU_ENTRY_SCRATCH0_OFFSET, CPU_ENTRY_SCRATCH1_OFFSET};
+@@ -181,26 +179,6 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
+         const CLIC_INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
+         const CLIC_CAUSE_MASK: usize = 0xfff;
+         let raw = scause.bits();
+-        crate::trap::riscv32_dbg::TRAP_COUNT
+-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+-        crate::trap::riscv32_dbg::PREV_SCAUSE.store(
+-            crate::trap::riscv32_dbg::LAST_SCAUSE.load(core::sync::atomic::Ordering::Relaxed),
+-            core::sync::atomic::Ordering::Relaxed,
+-        );
+-        crate::trap::riscv32_dbg::PREV_SEPC.store(
+-            crate::trap::riscv32_dbg::LAST_SEPC.load(core::sync::atomic::Ordering::Relaxed),
+-            core::sync::atomic::Ordering::Relaxed,
+-        );
+-        crate::trap::riscv32_dbg::PREV_STVAL.store(
+-            crate::trap::riscv32_dbg::LAST_STVAL.load(core::sync::atomic::Ordering::Relaxed),
+-            core::sync::atomic::Ordering::Relaxed,
+-        );
+-        crate::trap::riscv32_dbg::LAST_SCAUSE
+-            .store(raw as u32, core::sync::atomic::Ordering::Relaxed);
+-        crate::trap::riscv32_dbg::LAST_SEPC
+-            .store(tf.raw.0.sepc as u32, core::sync::atomic::Ordering::Relaxed);
+-        crate::trap::riscv32_dbg::LAST_STVAL
+-            .store(stval::read() as u32, core::sync::atomic::Ordering::Relaxed);
+         if raw & CLIC_INTERRUPT_BIT != 0 {
+             crate::trap::dispatch_irq(
+                 raw,
+@@ -216,8 +194,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
+             3 => handle_breakpoint(tf),
+             code => {
+                 let snapshot = tf.snapshot();
+-                let bt =
+-                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
++                let bt = crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                 panic!(
+                     "Unhandled RISC-V32 exception {code} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
+                     tf.raw.0.sepc,
+@@ -244,7 +221,9 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
+         if !fixed {
+             if let Ok(cause) = scause.cause().try_into::<I, E>() {
+                 match cause {
+-                    Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
++                    Trap::Exception(E::LoadPageFault) => {
++                        handle_page_fault(tf, PageFaultFlags::READ)
++                    }
+                     Trap::Exception(E::StorePageFault) => {
+                         handle_page_fault(tf, PageFaultFlags::WRITE)
+                     }
+@@ -276,8 +255,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
+                 }
+             } else {
+                 let snapshot = tf.snapshot();
+-                let bt =
+-                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
++                let bt = crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                 panic!(
+                     "Unknown trap {:#x?} @ {:#x}:\n{:#x?}\n{}",
+                     scause.cause(),
+diff --git a/components/axcpu/src/trap/mod.rs b/components/axcpu/src/trap/mod.rs
+index 9c39ecc702a94aa058246de332bae6d70008e54a..a337d936e1b2ad2e7e58f69b50cfdd3a9d4a4540 100644
+--- a/components/axcpu/src/trap/mod.rs
++++ b/components/axcpu/src/trap/mod.rs
+@@ -57,26 +57,6 @@ fn default_debug_handler(_tf: &mut KernelTrapFrame<'_>) -> bool {
+     false
+ }
+ 
+-/// RV32 boot diagnostics: record the most recent trap.
+-pub mod riscv32_dbg {
+-    use core::sync::atomic::AtomicU32;
+-
+-    /// Number of traps observed.
+-    pub static TRAP_COUNT: AtomicU32 = AtomicU32::new(0);
+-    /// Last raw `scause` value.
+-    pub static LAST_SCAUSE: AtomicU32 = AtomicU32::new(0);
+-    /// Last `sepc` value.
+-    pub static LAST_SEPC: AtomicU32 = AtomicU32::new(0);
+-    /// Last `stval` value.
+-    pub static LAST_STVAL: AtomicU32 = AtomicU32::new(0);
+-    /// Second-to-last raw `scause` value.
+-    pub static PREV_SCAUSE: AtomicU32 = AtomicU32::new(0);
+-    /// Second-to-last `sepc` value.
+-    pub static PREV_SEPC: AtomicU32 = AtomicU32::new(0);
+-    /// Second-to-last `stval` value.
+-    pub static PREV_STVAL: AtomicU32 = AtomicU32::new(0);
+-}
+-
+ static IRQ_HANDLER: AtomicUsize = AtomicUsize::new(0);
+ static PAGE_FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
+ static BREAKPOINT_HANDLER: AtomicUsize = AtomicUsize::new(0);
+diff --git a/drivers/ax-driver/src/serial/esp32s31.rs b/drivers/ax-driver/src/serial/esp32s31.rs
+index 02235269f5bb665ba5bf7b8ec07c7552b387d169..476562aa542967f8af7f15013f47c43e31d2f7c4 100644
+--- a/drivers/ax-driver/src/serial/esp32s31.rs
++++ b/drivers/ax-driver/src/serial/esp32s31.rs
+@@ -1,7 +1,6 @@
+ use core::num::NonZeroU32;
+ 
+ use irq_framework::{HwIrq, IrqDomainId, IrqId};
+-use log::info;
+ use rdif_serial::{
+     Config, ConfigError, IRQ_RX_BATCH_CAPACITY, IrqRxBatch, RxSample, SerialAddress,
+     SerialEventSet, SerialIrqEvent, SerialIrqReport, SerialParts, SplitUart, UartEmergencyTx,
+@@ -65,10 +64,7 @@ impl Esp32s31Uart {
+ 
+     fn configure_rx(&self) {
+         let conf1 = self.read(REG_CONF1);
+-        self.write(
+-            REG_CONF1,
+-            (conf1 & !0xff) | RX_FIFO_FULL_THRHD,
+-        );
++        self.write(REG_CONF1, (conf1 & !0xff) | RX_FIFO_FULL_THRHD);
+         let tout = self.read(REG_TOUT_CONF);
+         self.write(
+             REG_TOUT_CONF,
+@@ -79,13 +75,11 @@ impl Esp32s31Uart {
+     fn enable_rx_interrupts(&self) {
+         let enable = self.read(REG_INT_ENA);
+         self.write(REG_INT_ENA, enable | RX_INT_MASK);
+-        raw_dbg("[ENA]");
+     }
+ 
+     fn disable_rx_interrupts(&self) {
+         let enable = self.read(REG_INT_ENA);
+         self.write(REG_INT_ENA, enable & !RX_INT_MASK);
+-        raw_dbg("[DIS]");
+     }
+ }
+ 
+@@ -94,9 +88,8 @@ fn sbi_console_write_byte(byte: u8) {
+     unsafe {
+         core::arch::asm!(
+             "ecall",
+-            in("a0") byte as usize,
+-            in("a1") 0usize,
+-            in("a2") 0usize,
++            inlateout("a0") byte as usize => _,
++            lateout("a1") _,
+             in("a6") 2usize,
+             in("a7") 0x4442_434Eusize,
+             options(nostack),
+@@ -104,12 +97,6 @@ fn sbi_console_write_byte(byte: u8) {
+     }
+ }
+ 
+-fn raw_dbg(text: &str) {
+-    for &byte in text.as_bytes() {
+-        sbi_console_write_byte(byte);
+-    }
+-}
+-
+ impl UartPort for Esp32s31Uart {
+     fn read_baudrate(&mut self) -> Result<Option<NonZeroU32>, ConfigError> {
+         Ok(NonZeroU32::new(LINE_BAUDRATE))
+@@ -144,11 +131,7 @@ impl UartPort for Esp32s31Uart {
+     }
+ 
+     fn read_rx(&mut self) -> Option<RxSample> {
+-        let byte = self.read_rx_byte();
+-        if byte.is_some() {
+-            raw_dbg("[rx]");
+-        }
+-        byte.map(|byte| RxSample {
++        self.read_rx_byte().map(|byte| RxSample {
+             byte: Some(byte),
+             ..RxSample::default()
+         })
+@@ -186,7 +169,6 @@ impl UartPort for Esp32s31Uart {
+ 
+     fn mask_all(&mut self) {
+         self.write(REG_INT_ENA, 0);
+-        raw_dbg("[MALL]");
+     }
+ 
+     fn rearm(&mut self, sources: SerialEventSet) -> SerialEventSet {
+@@ -194,10 +176,8 @@ impl UartPort for Esp32s31Uart {
+         if sources.has_rx() {
+             if self.rx_fifo_count() != 0 {
+                 ready |= SerialEventSet::RX_DATA;
+-                raw_dbg("[RD-data]");
+             } else {
+                 self.enable_rx_interrupts();
+-                raw_dbg("[RD-ena]");
+             }
+         }
+         ready
+@@ -212,13 +192,9 @@ impl UartIrq for Esp32s31Uart {
+     }
+ 
+     fn handle(&mut self) -> Option<SerialIrqReport> {
+-        let fifo = self.rx_fifo_count();
+-        if fifo == 0 {
+-            self.write(REG_INT_CLR, RX_INT_MASK);
+-            raw_dbg("[IRQ0]");
+-            return None;
+-        }
+-        raw_dbg("[IRQ]");
++        // Acknowledge the sampled edge before draining. A byte arriving
++        // after the final FIFO read must retain its own pending interrupt.
++        self.write(REG_INT_CLR, RX_INT_MASK);
+         let mut rx = IrqRxBatch::new();
+         for _ in 0..IRQ_RX_BATCH_CAPACITY {
+             let Some(byte) = self.read_rx_byte() else {
+@@ -231,13 +207,21 @@ impl UartIrq for Esp32s31Uart {
+             rx.try_push(sample)
+                 .expect("the fixed RX batch loop cannot overflow its capacity");
+         }
+-        self.disable_rx_interrupts();
+-        self.write(REG_INT_CLR, RX_INT_MASK);
++        if rx.is_empty() {
++            return None;
++        }
++        // The runtime masks deferred RX under the same register gate.
++        // A drained FIFO stays armed while the worker delivers the batch.
++        let rearm = if rx.len() == IRQ_RX_BATCH_CAPACITY {
++            SerialEventSet::RX
++        } else {
++            SerialEventSet::empty()
++        };
+         Some(SerialIrqReport::new(
+             SerialIrqEvent {
+                 events: SerialEventSet::RX_DATA,
+                 rx_errors: Default::default(),
+-                rearm: SerialEventSet::RX,
++                rearm,
+             },
+             rx,
+         ))
+@@ -294,14 +278,6 @@ fn probe_esp32s31_uart(plat_dev: rdrive::PlatformDevice) -> Result<(), OnProbeEr
+         CPU_LOCAL_IRQ_DOMAIN,
+         HwIrq(UART0_CLIC_ID as u32),
+     ));
+-    info!(
+-        "ESP32-S31 UART0 registered at {:#x} (status={:#x} conf1={:#x} tout={:#x} int_ena={:#x})",
+-        uart.base,
+-        uart.read(REG_STATUS),
+-        uart.read(REG_CONF1),
+-        uart.read(REG_TOUT_CONF),
+-        uart.read(REG_INT_ENA)
+-    );
+     plat_dev.register(PlatformSerialDevice::new(
+         probed,
+         "esp32s31/uart0".into(),
+diff --git a/memory/buddy-slab-allocator/src/global.rs b/memory/buddy-slab-allocator/src/global.rs
+index 739c16a4581897c3e985629f464a1bfd70dfa73f..af34b647c8b65b322486724677d06757238fbcf1 100644
+--- a/memory/buddy-slab-allocator/src/global.rs
++++ b/memory/buddy-slab-allocator/src/global.rs
+@@ -98,6 +98,26 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
+                 }
+             };
+ 
++            // On RV32 the alignment gap can account for a large fraction
++            // of RAM. Move the first section's metadata by whole pages,
++            // keeping the same aligned heap and its full page count. The
++            // disjoint prefix can then host a compact slab/page section.
++            #[cfg(target_arch = "riscv32")]
++            let (prefix, layout, raw_region_start, raw_region_size) = {
++                let meta_end = layout.meta_start
++                    + BuddyAllocator::<PAGE_SIZE>::required_meta_size(layout.managed_heap_size);
++                let prefix_len = (layout.managed_heap_start - meta_end) / PAGE_SIZE * PAGE_SIZE;
++                let (prefix, seed) = region.split_at_mut(prefix_len);
++                let start = seed.as_mut_ptr() as usize;
++                let layout = BuddySection::compute_region_layout_with_heap_align::<PAGE_SIZE>(
++                    start,
++                    seed.len(),
++                    REGION_GRANULE,
++                )
++                .expect("shifting metadata within its alignment gap preserves the heap");
++                (prefix, layout, start, seed.len())
++            };
++
+             let mut buddy = self.buddy();
+             buddy.reset();
+             if let Err(err) = buddy.add_region_raw(SectionInitSpec {
+@@ -117,6 +137,14 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
+             drop(buddy);
+ 
+             self.initialized.store(true, Ordering::Release);
++            #[cfg(target_arch = "riscv32")]
++            if !prefix.is_empty() {
++                // SAFETY: split_at_mut excluded the prefix from the seed,
++                // including its metadata. Both retain the original lifetime.
++                if let Err(error) = self.add_compact_region(prefix) {
++                    log::warn!("could not reuse heap alignment prefix: {error:?}");
++                }
++            }
+ 
+             log::debug!(
+                 "GlobalAllocator: region {:#x}+{:#x}, section {:#x}, first heap {:#x}+{:#x}",
+diff --git a/os/StarryOS/kernel/src/mm/aspace/mod.rs b/os/StarryOS/kernel/src/mm/aspace/mod.rs
+index 68611daa5bcd2297e06ee316c76a8aed5d7d8775..902eecd4584b51f01037d658a4019ca28d9234d2 100644
+--- a/os/StarryOS/kernel/src/mm/aspace/mod.rs
++++ b/os/StarryOS/kernel/src/mm/aspace/mod.rs
+@@ -1080,17 +1080,13 @@ impl AddrSpace {
+         for range in ranges {
+             for entry in self.pt.walk_occupied_range(range.start, range.end) {
+                 let leaf_start = entry.vaddr;
+-                let Some(page_size) = self.pt.mapping_size_for_level(entry.level) else {
+-                    warn!(
+-                        "malformed pte leaf: vaddr={:#x} level={}",
+-                        leaf_start, entry.level
+-                    );
+-                    return Err(StarryError::BadState);
+-                };
+-                let Some(leaf_end) = leaf_start.checked_add(page_size) else {
+-                    warn!("pte leaf end overflow: vaddr={:#x} size={:#x}", leaf_start, page_size);
+-                    return Err(StarryError::BadState);
+-                };
++                let page_size = self
++                    .pt
++                    .mapping_size_for_level(entry.level)
++                    .ok_or(StarryError::BadState)?;
++                let leaf_end = leaf_start
++                    .checked_add(page_size)
++                    .ok_or(StarryError::BadState)?;
+                 if leaf_start >= range.end || leaf_end <= range.start {
+                     continue;
+                 }
+@@ -1113,7 +1109,6 @@ impl AddrSpace {
+     /// leaves in the requested ranges. Both directions are verified so neither
+     /// a PTE without a MappingSlot nor a Present slot without a PTE can enter a
+     /// transaction preimage.
+-    #[track_caller]
+     fn materialized_slots_overlapping(
+         &self,
+         ranges: &[VirtAddrRange],
+@@ -1128,46 +1123,20 @@ impl AddrSpace {
+                 space_id: self.id,
+                 va: leaf.range.start,
+             };
+-            let Some(slot) = self.mapping_slots.get(&key).cloned() else {
+-                warn!(
+-                    "pte leaf without mapping slot: va={:#x} paddr={:#x} size={:#x} slots_total={}",
+-                    leaf.range.start,
+-                    leaf.paddr.as_usize(),
+-                    leaf.range.size(),
+-                    self.mapping_slots.len()
+-                );
+-                return Err(StarryError::BadState);
+-            };
+-            let Some(expected_size) = PAGE_SIZE_4K
++            let slot = self
++                .mapping_slots
++                .get(&key)
++                .cloned()
++                .ok_or(StarryError::BadState)?;
++            let expected_size = PAGE_SIZE_4K
+                 .checked_shl(slot.page_order.get().into())
+-            else {
+-                warn!(
+-                    "slot page order overflow: va={:#x} order={:?}",
+-                    slot.va,
+-                    slot.page_order.get()
+-                );
+-                return Err(StarryError::BadState);
+-            };
++                .ok_or(StarryError::BadState)?;
+             if slot.state() != SlotState::Present
+                 || slot.mm_id != self.id
+                 || slot.va != key.va
+                 || expected_size != leaf.range.size()
+                 || slot.mapped_paddr() != Some(leaf.paddr)
+             {
+-                warn!(
+-                    "pte leaf / slot mismatch: leaf.va={:#x} leaf.paddr={:#x} leaf.size={:#x} \
+-                     slot.va={:?} state={:?} slot.mm={:?} self={:?} expected_size={:#x} \
+-                     slot.paddr={:?}",
+-                    leaf.range.start,
+-                    leaf.paddr.as_usize(),
+-                    leaf.range.size(),
+-                    slot.va,
+-                    slot.state(),
+-                    slot.mm_id,
+-                    self.id,
+-                    expected_size,
+-                    slot.mapped_paddr()
+-                );
+                 return Err(StarryError::BadState);
+             }
+             slots.push((key, slot, leaf));
+@@ -1177,43 +1146,6 @@ impl AddrSpace {
+             .map(|range| self.mapping_slots_overlapping(*range).count())
+             .sum::<usize>();
+         if overlapping_slots != slots.len() {
+-            let caller = core::panic::Location::caller();
+-            warn!(
+-                "slot/leaf count mismatch: overlapping_slots={} pte_leaves={} ranges={:?} \
+-                 caller={}:{}",
+-                overlapping_slots,
+-                slots.len(),
+-                ranges,
+-                caller.file(),
+-                caller.line()
+-            );
+-            for range in ranges {
+-                for (key, slot) in self.mapping_slots_overlapping(*range) {
+-                    match self.pt.query_occupied(slot.va) {
+-                        Ok((pte, level)) => warn!(
+-                            "  slot key.va={:#x} va={:?} state={:?} order={} paddr={:?} \
+-                             pte_level={} pte_present={} pte_paddr={:#x}",
+-                            key.va.as_usize(),
+-                            slot.va,
+-                            slot.state(),
+-                            slot.page_order.get(),
+-                            slot.mapped_paddr().map(|p| p.as_usize()),
+-                            level,
+-                            pte.present(),
+-                            pte.paddr(level > 1).as_usize()
+-                        ),
+-                        Err(err) => warn!(
+-                            "  slot key.va={:#x} va={:?} state={:?} order={} paddr={:?} \
+-                             query_err={err:?}",
+-                            key.va.as_usize(),
+-                            slot.va,
+-                            slot.state(),
+-                            slot.page_order.get(),
+-                            slot.mapped_paddr().map(|p| p.as_usize())
+-                        ),
+-                    }
+-                }
+-            }
+             return Err(StarryError::BadState);
+         }
+         Ok(slots)
+@@ -2239,10 +2171,6 @@ impl AddrSpace {
+ 
+     fn validate_region(&self, start: VirtAddr, size: usize) -> StarryResult {
+         if self.mutation_gate.needs_repair() {
+-            warn!(
+-                "validate_region: mutation gate needs repair (start={:?} size={:#x})",
+-                start, size
+-            );
+             return Err(StarryError::BadState);
+         }
+         if size == 0 || !self.contains_range(start, size) {
+@@ -2257,7 +2185,6 @@ impl AddrSpace {
+     /// Retains the exact materialized leaves and their frame owners before a
+     /// mapping replacement starts.  The immutable VMA root is deliberately
+     /// not changed here; it remains the publication preimage until commit.
+-    #[track_caller]
+     fn capture_mapping_preimage(&self, range: VirtAddrRange) -> StarryResult<MappingPreimage> {
+         self.capture_mapping_preimage_ranges(&[range])
+     }
+@@ -2266,7 +2193,6 @@ impl AddrSpace {
+     /// disjoint ranges.  `mremap` uses this before publishing its destination
+     /// so a later PTE or metadata failure can restore both the source and a
+     /// replaced fixed target, rather than merely deleting the new target.
+-    #[track_caller]
+     fn capture_mapping_preimage_ranges(
+         &self,
+         ranges: &[VirtAddrRange],
+@@ -2287,17 +2213,14 @@ impl AddrSpace {
+             .map_err(|_| StarryError::NoMemory)?;
+         for (key, slot, occupied_leaf) in resident_slots {
+             let page_size = occupied_leaf.range.size();
+-            let Some(end) = slot.va.checked_add(page_size) else {
+-                warn!(
+-                    "preimage: va overflow slot.va={:?} page_size={:#x}",
+-                    slot.va, page_size
+-                );
+-                return Err(StarryError::BadState);
+-            };
+-            let Some(range) = ranges.iter().find(|range| slot.overlaps(**range)) else {
+-                warn!("preimage: no range overlaps slot.va={:?}", slot.va);
+-                return Err(StarryError::BadState);
+-            };
++            let end = slot
++                .va
++                .checked_add(page_size)
++                .ok_or(StarryError::BadState)?;
++            let range = ranges
++                .iter()
++                .find(|range| slot.overlaps(**range))
++                .ok_or(StarryError::BadState)?;
+             // A partial huge-leaf replacement needs the THP split receipt.
+             // Reject it before mutation until that typed split path is active;
+             // restoring only part of a block descriptor would be unsound.
+@@ -2305,25 +2228,20 @@ impl AddrSpace {
+                 return Err(StarryError::OperationNotSupported);
+             }
+             let paddr = occupied_leaf.paddr;
+-            let Some(backend) = self.vma_root.lookup_entry(slot.va).map(|entry| entry.operation_clone())
+-            else {
+-                warn!(
+-                    "preimage: no vma entry for slot.va={:?} range={:?}",
+-                    slot.va, range
+-                );
+-                return Err(StarryError::BadState);
+-            };
++            let backend = self
++                .vma_root
++                .lookup_entry(slot.va)
++                .map(|entry| entry.operation_clone())
++                .ok_or(StarryError::BadState)?;
+             let page = slot.page.clone();
+             let frame_start = page.frame().paddr().as_usize();
+-            let Some(frame_end) = frame_start.checked_add(page.frame().size()) else {
+-                warn!("preimage: frame overflow start={:#x}", frame_start);
+-                return Err(StarryError::BadState);
+-            };
++            let frame_end = frame_start
++                .checked_add(page.frame().size())
++                .ok_or(StarryError::BadState)?;
+             let leaf_start = paddr.as_usize();
+-            let Some(leaf_end) = leaf_start.checked_add(page_size) else {
+-                warn!("preimage: leaf overflow start={:#x}", leaf_start);
+-                return Err(StarryError::BadState);
+-            };
++            let leaf_end = leaf_start
++                .checked_add(page_size)
++                .ok_or(StarryError::BadState)?;
+             if key.va != slot.va
+                 || slot.state() != SlotState::Present
+                 || slot.mm_id != self.id
+@@ -2332,24 +2250,6 @@ impl AddrSpace {
+                 || leaf_start < frame_start
+                 || leaf_end > frame_end
+             {
+-                warn!(
+-                    "preimage mismatch: key.va={:?} slot.va={:?} state={:?} slot.mm={:?} self={:?} \
+-                     slot.mapping={:?} backend.mapping={:?} slot.paddr={:?} paddr={:#x} \
+-                     leaf=[{:#x},{:#x}) frame=[{:#x},{:#x})",
+-                    key.va,
+-                    slot.va,
+-                    slot.state(),
+-                    slot.mm_id,
+-                    self.id,
+-                    slot.mapping,
+-                    backend.mapping_id(),
+-                    slot.mapped_paddr(),
+-                    paddr.as_usize(),
+-                    leaf_start,
+-                    leaf_end,
+-                    frame_start,
+-                    frame_end
+-                );
+                 return Err(StarryError::BadState);
+             }
+             leaves.push(ResidentLeafPreimage {
+diff --git a/os/StarryOS/kernel/src/mm/aspace/mutation.rs b/os/StarryOS/kernel/src/mm/aspace/mutation.rs
+index 3db9e348694c8eeb845e34f6860efc62649db06c..7b2f252e62cd3a1a3489b5f35dd5bf384df23fdf 100644
+--- a/os/StarryOS/kernel/src/mm/aspace/mutation.rs
++++ b/os/StarryOS/kernel/src/mm/aspace/mutation.rs
+@@ -422,17 +422,7 @@ impl MutationGate {
+         self.health.load(Ordering::Acquire) != 0
+     }
+ 
+-    #[track_caller]
+     pub fn mark_needs_repair(&self) {
+-        #[cfg(target_arch = "riscv32")]
+-        if self.health.load(Ordering::Acquire) == 0 {
+-            let loc = core::panic::Location::caller();
+-            warn!(
+-                "mutation gate marked needs_repair at {}:{}",
+-                loc.file(),
+-                loc.line()
+-            );
+-        }
+         self.health.store(1, Ordering::Release);
+     }
+ 
+diff --git a/os/StarryOS/kernel/src/mm/loader.rs b/os/StarryOS/kernel/src/mm/loader.rs
+index f4f78380d43f92eab7146364a0e65f9f3aa34c8b..c772a973b85df10530395b4d827ace94924ba6ac 100644
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -210,18 +210,18 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
+             push(arg.as_bytes())
+         })
+         .collect();
+-    let padding_null = "\0".repeat(size_of::<usize>());
+-    let sp = push(padding_null.as_bytes());
+-
+-    push(&b"\0".repeat(sp % 16));
+-
+-    if (envs.len() + args.len() + 3) & 1 != 0 {
+-        push(padding_null.as_bytes());
+-    }
+-
++    let padding_null = [0; size_of::<usize>()];
++    let sp = push(&padding_null);
+     let has_random = auxv.iter().any(|entry| entry.get_type() == AuxType::RANDOM);
+     let has_execfn = auxv.iter().any(|entry| entry.get_type() == AuxType::EXECFN);
+ 
++    // Keep argc, argv, envp and auxv contiguous. On RV32 an auxiliary
++    // entry is only eight bytes, so even the entry count affects alignment.
++    let aux_count = auxv.len() + 1 + usize::from(!has_execfn) + usize::from(!has_random);
++    let table_bytes =
++        (args.len() + envs.len() + 3) * size_of::<usize>() + aux_count * size_of::<AuxEntry>();
++    push(&[0; 16][..(sp - table_bytes) % 16]);
++
+     // `push` prepends bytes to the stack image. Push the terminator first so
+     // user memory presents auxv as: supplied entries, AT_RANDOM, AT_EXECFN,
+     // AT_NULL. Without AT_NULL, musl keeps parsing argv/env padding as auxv
+@@ -235,9 +235,9 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
+     }
+     push(auxv.as_bytes());
+ 
+-    push(padding_null.as_bytes());
++    push(&padding_null);
+     push(envs_slice.as_bytes());
+-    push(padding_null.as_bytes());
++    push(&padding_null);
+     push(argv_slice.as_bytes());
+     let sp = push(args.len().as_bytes());
+ 
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs b/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
+index 8f7a4c8c907814bd1e5a16aac5744bde8aa42196..62f154cac682276a93d91f684561e790688fccd7 100644
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
+@@ -355,9 +355,6 @@ impl TtyRead for SerialReader {
+             }
+         }
+ 
+-        if total > 0 {
+-            info!("ttyS{} read {} input bytes", self.backend.number, total);
+-        }
+         total
+     }
+ 
+diff --git a/os/StarryOS/kernel/src/syscall/task/clone.rs b/os/StarryOS/kernel/src/syscall/task/clone.rs
+index 43dd6fe39d8c22762bb96b9f5ea2d05233ac5377..9d5a91b2da3ab74b19f8d15890ab1d6c96dd692b 100644
+--- a/os/StarryOS/kernel/src/syscall/task/clone.rs
++++ b/os/StarryOS/kernel/src/syscall/task/clone.rs
+@@ -227,8 +227,6 @@ impl CloneArgs {
+             "do_clone <= flags: {:?}, exit_signal: {}, stack: {:#x}, tls: {:#x}",
+             flags, exit_signal, stack, tls
+         );
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C1 clone enter flags={flags:?}");
+ 
+         let exit_signal = if exit_signal > 0 {
+             Some(Signo::from_repr(exit_signal as u8).ok_or(StarryError::InvalidInput)?)
+@@ -388,8 +386,6 @@ impl CloneArgs {
+             .prepare_fork(identity.clone())?;
+             let proc = prepared.process().clone();
+             prepared_fork = Some(prepared);
+-            #[cfg(target_arch = "riscv32")]
+-            info!("C2 clone before aspace clone");
+ 
+             let aspace = if flags.contains(CloneFlags::VM) {
+                 old_proc_data
+@@ -398,11 +394,7 @@ impl CloneArgs {
+             } else {
+                 let parent_mm = old_proc_data.pin_aspace()?;
+                 let aspace = parent_mm.lock().try_clone()?;
+-                #[cfg(target_arch = "riscv32")]
+-                info!("C3 clone aspace cloned");
+                 copy_from_kernel(&mut aspace.lock())?;
+-                #[cfg(target_arch = "riscv32")]
+-                info!("C4 clone copy_from_kernel done");
+                 MmHandle::from_arc(aspace).map_err(|_| StarryError::BadState)?
+             };
+ 
+@@ -496,8 +488,6 @@ impl CloneArgs {
+             curr_thread.signal().blocked(),
+             scope,
+         )?;
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C5 clone thread created");
+         thr.set_nice(child_nice);
+         if flags.contains(CloneFlags::CHILD_CLEARTID) {
+             thr.set_clear_child_tid(child_tid);
+@@ -541,15 +531,11 @@ impl CloneArgs {
+             options,
+         )
+         .map_err(map_task_creation_error)?;
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C6 clone prepared_user_thread");
+ 
+         #[cfg(target_arch = "aarch64")]
+         prepared_task
+             .with_task(|task| crate::perf::task::on_clone_inherit(curr_thread, task.as_thread()));
+         let staged_task = prepared_task.stage().map_err(map_task_creation_error)?;
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C7 clone staged_task");
+         staged_task
+             .with_task(|task| crate::perf::sw::on_clone_inherit(curr_thread, task.as_thread()));
+         if let Some((pidfd_ptr, fd)) = pidfd_copyout {
+@@ -617,11 +603,7 @@ impl CloneArgs {
+ 
+         cgroup_guard.commit();
+         clone_transaction.commit();
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C8 clone before activate");
+         let task = staged_task.activate();
+-        #[cfg(target_arch = "riscv32")]
+-        info!("C9 clone activated");
+ 
+         if trace_clone && needs_vfork_block {
+             let _ = crate::task::send_signal_to_thread(
+diff --git a/os/StarryOS/kernel/src/syscall/task/execve.rs b/os/StarryOS/kernel/src/syscall/task/execve.rs
+index 61e317f2048f8b84677c386303c435ed4a8a6dda..8aeefb622eaca4c0f6b4446bad60210971b93249 100644
+--- a/os/StarryOS/kernel/src/syscall/task/execve.rs
++++ b/os/StarryOS/kernel/src/syscall/task/execve.rs
+@@ -96,8 +96,6 @@ pub fn sys_execve(
+     envp: *const *const c_char,
+ ) -> crate::StarryResult<isize> {
+     let path = vm_load_string(current, path)?;
+-    #[cfg(target_arch = "riscv32")]
+-    info!("sys_execve path={path:?}");
+     let loc = if let Some(fd) = self_fd_number(&path) {
+         match resolve_fd(fd)? {
+             ResolveAtResult::File(loc) => loc,
+@@ -190,8 +188,6 @@ fn do_execve(
+     let mut arg_bytes = 0;
+     let mut args = load_exec_vec(current, argv, &mut arg_bytes)?;
+     let envs = load_exec_vec(current, envp, &mut arg_bytes)?;
+-    #[cfg(target_arch = "riscv32")]
+-    info!("execve args loaded: args={} envs={}", args.len(), envs.len());
+ 
+     // Linux still supplies an empty string as argv[0] to the new image, so
+     // normalize an empty argv here.
+@@ -252,19 +248,9 @@ fn do_execve(
+     // pinned now, so the post-teardown commit phase doesn't re-resolve
+     // the pathname (the FS could change while siblings are being reaped).
+     let mut image_builder = new_user_image_builder()?;
+-    #[cfg(target_arch = "riscv32")]
+-    info!("execve loading user app");
+     let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, &thr.cred())?;
+-    #[cfg(target_arch = "riscv32")]
+-    info!("execve user app loaded; preparing image");
+     let prepared_image = image_builder.finish(loaded_image)?;
+     let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
+-    #[cfg(target_arch = "riscv32")]
+-    info!(
+-        "execve image prepared: entry={:#x} sp={:#x}",
+-        entry_point.as_usize(),
+-        user_stack_base
+-    );
+ 
+     // Registration, runtime ownership and process metadata must all be ready
+     // before the first sibling is killed, which is already irreversible.
+@@ -378,8 +364,6 @@ fn do_execve(
+         || curr.switch_address_space(scheduler_address_space),
+         |old_memory| old_memory.retire(),
+     );
+-    #[cfg(target_arch = "riscv32")]
+-    info!("execve memory handoff done");
+ 
+     // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
+     // image. Do this only after crossing the point of no return so a failed
+diff --git a/os/StarryOS/kernel/src/task/ops.rs b/os/StarryOS/kernel/src/task/ops.rs
+index c6bfb08292cf254c3d6f653192021b5c4bb4e668..06e8b078bd47dd44885766c2bff0675cf392a4b0 100644
+--- a/os/StarryOS/kernel/src/task/ops.rs
++++ b/os/StarryOS/kernel/src/task/ops.rs
+@@ -575,8 +575,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+     // pthread joiner; otherwise userspace can observe thread exit before the
+     // OWNER_DIED handoff has been written.
+     release_robust_futexes(&curr);
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E1 exit: robust futexes released");
+ 
+     let clear_child_tid = thr.clear_child_tid() as *mut u32;
+     if clear_child_tid.vm_write(&curr, 0).is_ok() {
+@@ -591,8 +589,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+     // close_range(CLOSE_RANGE_UNSHARE). Release it when that thread exits;
+     // shared tables remain alive until their final sharer exits.
+     crate::file::close_all_fds();
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E2 exit: fds closed");
+ 
+     // Linux exit_fs() precedes zombie publication. A retained runtime task
+     // must not keep cwd/root references alive after waitpid can observe exit.
+@@ -607,8 +603,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+     // process slot is released and the zombie becomes waitable.
+     ax_runtime::thread::detach_current_address_space()
+         .unwrap_or_else(|error| panic!("failed to detach exiting task address space: {error}"));
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E3 exit: address space detached");
+ 
+     // Use the user-visible TID (`thr.tid()`), not the scheduler ID. After
+     // a non-leader `execve`'s de_thread the two differ, and the thread
+@@ -640,8 +634,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+         )
+     });
+     super::cgroup_exit_invariant::enforce(cgroup_exit);
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E4 exit: finish_thread_exit done");
+     if let ThreadExit::Last(exit_owner) = thread_exit {
+         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));
+         if process.pid().get() == 1 {
+@@ -651,28 +643,20 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+             );
+         }
+         thr.proc_data.release_cgroup_namespace();
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4a exit: cgroup ns released");
+         thr.proc_data
+             .cancel_interval_timer_alarm()
+             .apply_cancellation();
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4b exit: interval timer cancelled");
+         thr.proc_data.posix_timers().clear();
+ 
+         // AIO contexts pin the process address space and may have worker tasks
+         // waiting on outstanding requests. Tear them down before releasing the
+         // process address-space slot.
+         crate::syscall::cleanup_aio_contexts_for_process(thr.proc_data.identity().id());
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4c exit: aio contexts cleaned");
+ 
+         // Drop ptrace relationships owned by this process before publishing the
+         // final zombie state. Tracees blocked in ptrace-stop must not retain a
+         // dead tracer PID or stale stop context once the tracer is gone.
+         detach_live_tracees_of(&process.identity());
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4d exit: tracees detached");
+ 
+         // Release all POSIX (fcntl) locks held by this pid. Linux releases
+         // them implicitly via fl_release_private when the last fd referring
+@@ -683,8 +667,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+         let process_identity_id = process.identity().id();
+         crate::syscall::release_pid_locks(process_identity_id);
+         crate::syscall::release_pid_flock_locks(process_identity_id);
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4e exit: pid locks released");
+ 
+         // PID namespace init owns the only namespace-shutdown transaction.
+         // Global init's last-thread exit was rejected above. Close child publication before SIGKILL is
+@@ -709,8 +691,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+         } else {
+             close_process_relations_for_exit(process, &pid_ns)
+         };
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4f exit: relations closed");
+ 
+         if let Some(shutdown) = namespace_shutdown.as_ref() {
+             let sig = SignalInfo::new_kernel(Signo::SIGKILL);
+@@ -752,15 +732,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+         } else {
+             warn!("shared-memory exit cleanup skipped for an unavailable MM");
+         }
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4g exit: shm cleared");
+ 
+         // Release the process owner before publishing the zombie.  The typed
+         // MM lifecycle defers reclaim until all kernel pins and activations
+         // have quiesced, so this path cannot clear a root still in use.
+         thr.proc_data.retire_mm_owner();
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4h exit: mm owner retired");
+ 
+         publish_zombie(
+             &thr.proc_data,
+@@ -776,10 +752,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+             },
+         )
+         .expect("last process thread must own one live PID identity");
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E4i exit: zombie publish path done");
+-        #[cfg(target_arch = "riscv32")]
+-        info!("E5 exit: zombie published");
+         if let Some(parent) = process.parent()
+             && let Some(parent_data) = parent.identity().live_data()
+         {
+@@ -815,8 +787,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+             }
+             // Child exit state is published before waking waiters.
+             unsafe { parent_data.child_exit_event().wake(axpoll::IoEvents::IN) };
+-            #[cfg(target_arch = "riscv32")]
+-            info!("E6 exit: parent notified");
+         }
+         if let Some(tracer) = ptrace_tracer
+             && process
+@@ -853,14 +823,10 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+     }
+ 
+     // Every child thread owns its vfork completion, including CLONE_THREAD.
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E7 exit: before vfork/exit publication");
+     thr.notify_vfork_done();
+     thr.set_exit();
+     task_identity.notify_thread_pidfd_exit();
+     unsafe { thr.exit_event().wake(axpoll::IoEvents::IN) };
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E8 exit: exit event woken");
+ 
+     // The exit path is complete only after zombie publication, parent
+     // notification, and relation close. PID namespace shutdown waits on this
+@@ -870,8 +836,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
+     // Exec observes transfer readiness from the exact retained PID identity.
+     // Wake after completing that identity-owned exit path.
+     unsafe { thr.proc_data.thread_exit_event().wake(axpoll::IoEvents::IN) };
+-    #[cfg(target_arch = "riscv32")]
+-    info!("E9 exit: done");
+ }
+ 
+ /// Request a sibling thread to exit with thread-only semantics.
+diff --git a/os/StarryOS/kernel/src/task/user.rs b/os/StarryOS/kernel/src/task/user.rs
+index 0f0cc396011ee98c3e4d9986ba2ff94353db883f..0be6ec42e002373d7fcf531686ddc48e2333ad72 100644
+--- a/os/StarryOS/kernel/src/task/user.rs
++++ b/os/StarryOS/kernel/src/task/user.rs
+@@ -44,20 +44,6 @@ fn handle_user_page_fault(
+         };
+         let result = aspace.handle_page_fault_result(address, flags);
+         #[cfg(target_arch = "riscv32")]
+-        if matches!(result, FaultResult::Retry) {
+-            static RETRIES: core::sync::atomic::AtomicU32 =
+-                core::sync::atomic::AtomicU32::new(0);
+-            let n = RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+-            if n < 8 || n % 500 == 0 {
+-                info!(
+-                    "user page fault retry #{n}: pid={:?} addr={:#x} flags={:?}",
+-                    thread.proc_data.proc.pid(),
+-                    address,
+-                    flags
+-                );
+-            }
+-        }
+-        #[cfg(target_arch = "riscv32")]
+         if flags.contains(PageFaultFlags::EXECUTE)
+             && matches!(result, FaultResult::Handled | FaultResult::Retry)
+         {
+diff --git a/os/StarryOS/starryos/Cargo.toml b/os/StarryOS/starryos/Cargo.toml
+index 487c533e0300acbad8d27c75cc91bce5a0717fcf..6bda59fbb70f9a7d496216b05f2e0b1e48a0f7b4 100644
+--- a/os/StarryOS/starryos/Cargo.toml
++++ b/os/StarryOS/starryos/Cargo.toml
+@@ -61,6 +61,12 @@ ax-runtime = { workspace = true, features = ["ext-ld", "paging", "smp", "starry-
+ axplat-dyn = { workspace = true, features = ["smp"] }
+ starry-kernel = { workspace = true, features = ["dev-log", "ext4", "fat"] }
+ 
++# Starry runs in S-mode. RV32 emulates wider atomics with hashed global
++# locks. A timer/IPI handler must not spin on a lock held by the thread
++# it interrupted, even for a different atomic that hashes to the same slot.
++[target.'cfg(all(target_arch = "riscv32", target_os = "none"))'.dependencies]
++portable-atomic = { version = "1.15", default-features = false, features = ["fallback", "unsafe-assume-privileged", "s-mode"] }
++
+ [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
+ anyhow = { workspace = true, features = ["std"] }
+ axbuild = { workspace = true }
+diff --git a/os/arceos/modules/axruntime/src/bootstrap.rs b/os/arceos/modules/axruntime/src/bootstrap.rs
+index c5ebc3b2b0d790ea991adc93f8554c5755f169ca..dc17899ff0882d0799d6e6cb539c010cf61c2aed 100644
+--- a/os/arceos/modules/axruntime/src/bootstrap.rs
++++ b/os/arceos/modules/axruntime/src/bootstrap.rs
+@@ -187,9 +187,6 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
+         #[cfg(feature = "ipi")]
+         ax_hal::irq::set_run_on_cpu_sync(crate::ipi_delivery::run_on_cpu_sync);
+     }
+-    #[cfg(target_arch = "riscv32")]
+-    #[cfg(not(target_arch = "riscv32"))]
+-    let mark = |_b: u8| {};
+     {
+         info!("Initialize interrupt handlers...");
+         crate::interrupt_bootstrap::init_current_cpu();
+diff --git a/os/arceos/modules/axruntime/src/panic_output.rs b/os/arceos/modules/axruntime/src/panic_output.rs
+index d6cd087f0a708c4da01d04538f3b8e8ec73a04ee..b84da9616cb31970c5b791424ed2dd73f8671117 100644
+--- a/os/arceos/modules/axruntime/src/panic_output.rs
++++ b/os/arceos/modules/axruntime/src/panic_output.rs
+@@ -29,85 +29,7 @@ fn begin_panic() -> axpanic::OopsGuard {
+     }
+ }
+ 
+-/// Raw MMIO panic diagnostics that cannot fail with formatting or locks.
+-///
+-/// Tags: V=stvec T=tp S=sscratch F=sstatus E=sepc C=scause P=sp H=ring head,
+-/// then per ring slot A=sepc B=scause C=sp D=sstatus.
+-#[cfg(target_arch = "riscv32")]
+-fn raw_panic_diag() {
+-    use core::ptr::write_volatile;
+-
+-    fn put(b: u8) {
+-        // SAFETY: direct UART0 FIFO write on the fatal panic path.
+-        unsafe { write_volatile(0x7038a000 as *mut u32, b as u32) };
+-    }
+-    fn put_hex32(v: u32) {
+-        for i in (0..8u32).rev() {
+-            let nibble = ((v >> (i * 4)) & 0xf) as u8;
+-            put(if nibble < 10 {
+-                b'0' + nibble
+-            } else {
+-                b'a' + nibble - 10
+-            });
+-        }
+-    }
+-    fn line(tag: u8, v: u32) {
+-        put(b'@');
+-        put(tag);
+-        put(b'=');
+-        put_hex32(v);
+-        put(b'\n');
+-    }
+-
+-    let (stvec, sscratch, sstatus, sepc, scause, tp, sp): (u32, u32, u32, u32, u32, u32, u32);
+-    unsafe {
+-        core::arch::asm!("csrr {}, stvec", out(reg) stvec);
+-        core::arch::asm!("csrr {}, sscratch", out(reg) sscratch);
+-        core::arch::asm!("csrr {}, sstatus", out(reg) sstatus);
+-        core::arch::asm!("csrr {}, sepc", out(reg) sepc);
+-        core::arch::asm!("csrr {}, scause", out(reg) scause);
+-        core::arch::asm!("mv {}, tp", out(reg) tp);
+-        core::arch::asm!("mv {}, sp", out(reg) sp);
+-    }
+-    put(b'\n');
+-    line(b'V', stvec);
+-    line(b'T', tp);
+-    line(b'S', sscratch);
+-    line(b'F', sstatus);
+-    line(b'E', sepc);
+-    line(b'C', scause);
+-    line(b'P', sp);
+-
+-    unsafe extern "C" {
+-        static __axcpu_trap_ring: u32;
+-    }
+-    let base = &raw const __axcpu_trap_ring as *const u32;
+-    let head = unsafe { core::ptr::read_volatile(base) };
+-    line(b'H', head);
+-    let mut back = 1u32;
+-    while back <= 8 {
+-        let slot = head.wrapping_sub(back) & 63;
+-        let p = unsafe { base.add(1 + (slot as usize) * 4) };
+-        let (sepc_slot, scause_slot, sp_slot, sstatus_slot) = unsafe {
+-            (
+-                core::ptr::read_volatile(p),
+-                core::ptr::read_volatile(p.add(1)),
+-                core::ptr::read_volatile(p.add(2)),
+-                core::ptr::read_volatile(p.add(3)),
+-            )
+-        };
+-        line(b'A', sepc_slot);
+-        line(b'B', scause_slot);
+-        line(b'C', sp_slot);
+-        line(b'D', sstatus_slot);
+-        back += 1;
+-    }
+-    put(b'\n');
+-}
+-
+ fn panic_primary(info: &impl Display) -> ! {
+-    #[cfg(target_arch = "riscv32")]
+-    raw_panic_diag();
+     let _ = crate::emergency_console::write_fmt(format_args!("ARCEOS_PANIC_EMERGENCY\n{info}\n"));
+     let alloc = ax_alloc::global_allocator();
+     let _ = crate::emergency_console::write_fmt(format_args!(
+diff --git a/os/arceos/modules/axruntime/src/serial/mod.rs b/os/arceos/modules/axruntime/src/serial/mod.rs
+index d60779479823a1909e3fa5da26367a97b6d531da..4a67ccaa808f96772607188a54d7c0053872e2af 100644
+--- a/os/arceos/modules/axruntime/src/serial/mod.rs
++++ b/os/arceos/modules/axruntime/src/serial/mod.rs
+@@ -371,13 +371,9 @@ impl RuntimeShared {
+ 
+     fn enable_irq(&self) -> RuntimeResult {
+         let Some(handle) = self.irq_handle.get().copied() else {
+-            info!("serial {} enable_irq: no handle", self.info.name);
+             return Ok(());
+         };
+-        info!("serial {} enable_irq: handle={handle:?}", self.info.name);
+-        let result = ax_hal::irq::enable_irq(handle);
+-        info!("serial {} enable_irq result: {result:?}", self.info.name);
+-        result.map_err(|error| {
++        ax_hal::irq::enable_irq(handle).map_err(|error| {
+             warn!(
+                 "failed to enable serial IRQ for {}: {error:?}",
+                 self.info.name
+diff --git a/os/arceos/modules/axruntime/src/serial/worker.rs b/os/arceos/modules/axruntime/src/serial/worker.rs
+index 70a05c0724c2febff53e6d187a477b8df66cb1df..5bc210000ae9c006cef54e7a49305a5993e0790a 100644
+--- a/os/arceos/modules/axruntime/src/serial/worker.rs
++++ b/os/arceos/modules/axruntime/src/serial/worker.rs
+@@ -263,11 +263,6 @@ impl SerialWorker {
+     }
+ 
+     fn start_port(&mut self, start: PortStart<'_>) -> RuntimeResult {
+-        info!(
+-            "serial start_port: started={} configure={}",
+-            self.shared.started(),
+-            matches!(start, PortStart::Configure(_))
+-        );
+         self.shared.lifecycle.ensure_available()?;
+         if self.shared.started() {
+             return Ok(());
+diff --git a/os/arceos/modules/axruntime/src/sync_provider/host_mutex.rs b/os/arceos/modules/axruntime/src/sync_provider/host_mutex.rs
+index d00777b8f3a63e1880b114184773707e1831ef10..05f9c9cb2c4db8c451c5ccf3a668cdbce1c0a564 100644
+--- a/os/arceos/modules/axruntime/src/sync_provider/host_mutex.rs
++++ b/os/arceos/modules/axruntime/src/sync_provider/host_mutex.rs
+@@ -15,6 +15,7 @@ use std::{
+ };
+ 
+ use ax_sync::interface::{LockMetadata, MutexStorage};
++use portable_atomic::AtomicU64 as PortableAtomicU64;
+ 
+ struct BlockingMutex {
+     held: Mutex<bool>,
+@@ -121,7 +122,7 @@ struct HostMutexOps;
+ impl ax_sync::interface::MutexOps for HostMutexOps {
+     fn acquire(
+         storage: &MutexStorage,
+-        _next_waiter_sequence: &AtomicU64,
++        _next_waiter_sequence: &PortableAtomicU64,
+         _metadata: &LockMetadata,
+         _lock_addr: usize,
+         _subclass: u32,
+@@ -140,7 +141,7 @@ impl ax_sync::interface::MutexOps for HostMutexOps {
+ 
+     fn try_acquire(
+         storage: &MutexStorage,
+-        _next_waiter_sequence: &AtomicU64,
++        _next_waiter_sequence: &PortableAtomicU64,
+         _metadata: &LockMetadata,
+         _lock_addr: usize,
+         _subclass: u32,
+diff --git a/os/arceos/modules/axruntime/src/thread/address_space.rs b/os/arceos/modules/axruntime/src/thread/address_space.rs
+index 73e8f9073dfe22d051b8db68ca0041f25e7f124d..f4775cd146e6f2180c49e2480969d68cd8452e07 100644
+--- a/os/arceos/modules/axruntime/src/thread/address_space.rs
++++ b/os/arceos/modules/axruntime/src/thread/address_space.rs
+@@ -655,19 +655,6 @@ fn runtime_address_space(
+     Ok(unsafe { &*address_space })
+ }
+ 
+-#[cfg(feature = "uspace")]
+-fn offline_kernel_root() -> usize {
+-    if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
+-        // SAFETY: CPU offline holds IRQ exclusion, and bring-up published the
+-        // immutable root before the CPU became scheduler-visible.
+-        unsafe { with_current_cpu_pin(super::bootstrap::offline_kernel_root) }
+-    } else {
+-        // AArch64 and LoongArch keep kernel mappings in their separate upper
+-        // root. Zero leaves no lower/user translation active while offline.
+-        0
+-    }
+-}
+-
+ #[cfg(feature = "uspace")]
+ pub(super) fn current_hardware_root() -> usize {
+     ax_cpu::mmu::read_user_page_table().as_usize()
+@@ -1155,7 +1142,7 @@ fn release_active_address_space(pin: &CpuPin<'_>) -> bool {
+         return false;
+     }
+     install_hardware_root(
+-        offline_kernel_root(),
++        super::bootstrap::offline_kernel_root(pin),
+         HardwareAddressSpaceTransition::DifferentAddressSpace,
+     );
+     // Invalidate every local tag before dropping the MM's CPU lease,
+diff --git a/os/arceos/modules/axruntime/src/thread/bootstrap.rs b/os/arceos/modules/axruntime/src/thread/bootstrap.rs
+index 6989d132eeafdac890dfc5ea65775d661dc3c01b..667364221fd9bd6d8cca9d8d2ae5a37c6dec0a29 100644
+--- a/os/arceos/modules/axruntime/src/thread/bootstrap.rs
++++ b/os/arceos/modules/axruntime/src/thread/bootstrap.rs
+@@ -211,7 +211,15 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
+     }
+     #[cfg(feature = "uspace")]
+     {
+-        let kernel_root = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
++        // RISC-V (including Sv32) and x86 share a root for kernel and
++        // user mappings. Switching to a zero root would unmap the kernel
++        // itself when a lazy MM is reclaimed by IPI or the CPU goes offline.
++        // Architectures with a separate upper root can clear the user root.
++        let kernel_root = if cfg!(any(
++            target_arch = "x86_64",
++            target_arch = "riscv32",
++            target_arch = "riscv64"
++        )) {
+             ax_cpu::mmu::read_kernel_page_table().as_usize()
+         } else {
+             0
+diff --git a/os/arceos/modules/axruntime/src/thread/resources.rs b/os/arceos/modules/axruntime/src/thread/resources.rs
+index c5d6f1833b7199631ff52ab3a4f8eae10d0916cb..cba49dc0d615706b15f6e9b90653cd9fc54b13e1 100644
+--- a/os/arceos/modules/axruntime/src/thread/resources.rs
++++ b/os/arceos/modules/axruntime/src/thread/resources.rs
+@@ -252,18 +252,22 @@ fn allocate_virtual_stack(request: StackRequest) -> Result<StackHandle, RuntimeS
+         Err(RuntimeStatus::NoMemory) if !cfg!(feature = "fault-injection") => {
+             drain_cached_virtual_stacks();
+             ax_mm::retry_kernel_virtual_quarantines(CACHED_VIRTUAL_STACK_COUNT);
+-            let retry = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit());
++            let retry =
++                super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit());
+             if retry.is_err() {
+                 #[cfg(target_arch = "riscv32")]
+                 report_alloc_failure("vstack-box-retry");
+             }
+             retry?
+         }
+-        result => result.map_err(|error| {
++        result => {
+             #[cfg(target_arch = "riscv32")]
+-            report_alloc_failure("vstack-box");
+-            error
+-        })?,
++            let result = result.map_err(|error| {
++                report_alloc_failure("vstack-box");
++                error
++            });
++            result?
++        }
+     };
+     let allocation = match ax_mm::KernelVirtualAllocation::allocate(layout) {
+         Ok(allocation) => allocation,
+diff --git a/platforms/axplat-dyn/src/generic_timer.rs b/platforms/axplat-dyn/src/generic_timer.rs
+index 01dae8b30fcd9cb87371c33ea44003ed35757382..4009006a40fc485f60a3aba34dcdcae5deb7fbac 100644
+--- a/platforms/axplat-dyn/src/generic_timer.rs
++++ b/platforms/axplat-dyn/src/generic_timer.rs
+@@ -1,9 +1,8 @@
+ //! ARM Generic Timer.
+ 
+ // RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+-use portable_atomic::{AtomicU64, Ordering};
+-
+ use ax_lazyinit::OnceLock;
++use portable_atomic::{AtomicU64, Ordering};
+ 
+ const UNINIT_EPOCH_OFFSET_NANOS: u64 = u64::MAX;
+ static EPOCH_OFFSET_NANOS: AtomicU64 = AtomicU64::new(UNINIT_EPOCH_OFFSET_NANOS);
+@@ -64,7 +63,7 @@ impl ClockScale {
+ 
+ #[inline(always)]
+ pub(crate) fn current_ticks() -> u64 {
+-    somehal::timer::ticks() as _
++    somehal::timer::ticks64()
+ }
+ 
+ #[inline(always)]
+diff --git a/platforms/someboot/src/arch/riscv32/mod.rs b/platforms/someboot/src/arch/riscv32/mod.rs
+index bbb20bb1fe5cdafb22ef806ed44509a0385e6482..821f2a6f4ba0798d92521782e1be0968d7794b3b 100644
+--- a/platforms/someboot/src/arch/riscv32/mod.rs
++++ b/platforms/someboot/src/arch/riscv32/mod.rs
+@@ -13,17 +13,15 @@ mod relocate;
+ pub(crate) mod sbi;
+ mod trap;
+ 
++use core::ops::Range;
++
+ pub(crate) use entry::_secondary_entry;
+ pub use relocate::apply as relocate;
+ 
+-use core::ops::Range;
+-
+ use crate::{
+     ArchTrait, DCacheOp, SystimerArch,
+     boot_cell::BootCell,
+-    mem::{
+-        MemoryDescriptor, MemoryType, PageTableInfo, add_memory_descriptor, mmu,
+-    },
++    mem::{MemoryDescriptor, MemoryType, PageTableInfo, add_memory_descriptor, mmu},
+     power::CpuOnError,
+ };
+ #[cfg(any(uspace, hv))]
+@@ -152,8 +150,8 @@ impl ArchTrait for Arch {
+     fn virt_to_phys(vaddr: *const u8) -> usize {
+         let vaddr = vaddr as usize;
+         // 设备别名窗口先还原成物理地址。
+-        if (addrspace::IO_VADDR_BASE..addrspace::IO_VADDR_BASE
+-            + (addrspace::IO_PADDR_END - addrspace::IO_PADDR_BASE))
++        if (addrspace::IO_VADDR_BASE
++            ..addrspace::IO_VADDR_BASE + (addrspace::IO_PADDR_END - addrspace::IO_PADDR_BASE))
+             .contains(&vaddr)
+         {
+             return vaddr - addrspace::IO_VADDR_BASE + addrspace::IO_PADDR_BASE;
+@@ -245,7 +243,13 @@ impl ArchTrait for Arch {
+     }
+ 
+     fn systimer_tick() -> usize {
+-        ax_cpu::timer::read_counter() as usize
++        Self::systimer_tick64() as usize
++    }
++
++    fn systimer_tick64() -> u64 {
++        // The 320 MHz counter crosses a 32-bit word every 13.42 seconds.
++        // Keep both halves for elapsed time and the SBI TIME comparator.
++        ax_cpu::timer::read_counter()
+     }
+ 
+     fn dcache_range(op: DCacheOp, addr: usize, size: usize) {
+@@ -285,10 +289,7 @@ fn clic_input_ie_addr(input: usize) -> usize {
+     const CLIC_CTRL_OFFSET: usize = 0x1000;
+     const CLIC_INT_STRIDE: usize = 4;
+     const INT_IE: usize = 1;
+-    crate::mem::__io(CLIC_PADDR) as usize
+-        + CLIC_CTRL_OFFSET
+-        + input * CLIC_INT_STRIDE
+-        + INT_IE
++    crate::mem::__io(CLIC_PADDR) as usize + CLIC_CTRL_OFFSET + input * CLIC_INT_STRIDE + INT_IE
+ }
+ 
+ impl SystimerArch for Arch {
+@@ -324,7 +325,7 @@ impl SystimerArch for Arch {
+     }
+ 
+     fn systimer_set_deadline(deadline_ticks: u64) {
+-        let now = Self::systimer_tick() as u64;
++        let now = Self::systimer_tick64();
+         let next = crate::timer::next_cpu_timer_deadline(now, deadline_ticks);
+         let _ = sbi::set_timer(next);
+     }
+diff --git a/platforms/someboot/src/lib.rs b/platforms/someboot/src/lib.rs
+index 56f8c0a3285080101f7e06c31c3991c157d99ca2..dc35d2caf5fd91232f6ec52d5a6d280f7eca6c85 100644
+--- a/platforms/someboot/src/lib.rs
++++ b/platforms/someboot/src/lib.rs
+@@ -173,6 +173,12 @@ cfg_select! {
+             /// Get the current timer tick count
+             fn systimer_tick() -> usize;
+ 
++            /// Counter in the same full-width domain as absolute deadlines.
++            /// A native word is sufficient only on 64-bit platforms.
++            fn systimer_tick64() -> u64 {
++                Self::systimer_tick() as u64
++            }
++
+             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
+ 
+             /// Prepare cached pages before creating an uncached DMA alias.
+@@ -271,7 +277,7 @@ cfg_select! {
+                 const NANOS_PER_SEC: u128 = 1_000_000_000;
+                 let ticks =
+                     (interval.as_nanos() * Self::systimer_freq() as u128 / NANOS_PER_SEC) as u64;
+-                let deadline = (Self::systimer_tick() as u64).saturating_add(ticks.max(1));
++                let deadline = Self::systimer_tick64().saturating_add(ticks.max(1));
+                 Self::systimer_set_deadline(deadline);
+             }
+         }
+diff --git a/platforms/someboot/src/timer.rs b/platforms/someboot/src/timer.rs
+index 4e86c4334e171613eec059725a23f96c844ab40d..a433bd01c1faab16e48c39273f64e33dff519f05 100644
+--- a/platforms/someboot/src/timer.rs
++++ b/platforms/someboot/src/timer.rs
+@@ -127,6 +127,12 @@ pub fn ticks() -> usize {
+     crate::arch::Arch::systimer_tick()
+ }
+ 
++/// Returns the complete hardware counter, including the high word on RV32.
++#[inline]
++pub fn ticks64() -> u64 {
++    crate::arch::Arch::systimer_tick64()
++}
++
+ /// Reports whether scheduler users may sample the raw counter on any CPU.
+ #[inline]
+ #[cfg(not(target_arch = "x86_64"))]
+@@ -144,6 +150,11 @@ pub fn ticks_to_duration(ticks: usize) -> Duration {
+ /// Converts ticks using the counter frequency supplied by its owner.
+ #[inline]
+ pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
++    counter_duration(ticks as u64, freq)
++}
++
++#[inline]
++fn counter_duration(ticks: u64, freq: usize) -> Duration {
+     if freq == 0 {
+         return Duration::ZERO;
+     }
+@@ -176,7 +187,7 @@ pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> usize
+ #[inline]
+ #[cfg(not(target_arch = "x86_64"))]
+ pub fn elapsed() -> Duration {
+-    ticks_to_duration(ticks())
++    counter_duration(ticks64(), freq())
+ }
+ 
+ #[cfg(test)]
+diff --git a/platforms/somehal/src/arch/riscv32/clic.rs b/platforms/somehal/src/arch/riscv32/clic.rs
+index cdd76b94456f42585ca1780767042adec9e8a8f9..7bc2cdf32ec96fe473ea04433aaece2de5d76116 100644
+--- a/platforms/somehal/src/arch/riscv32/clic.rs
++++ b/platforms/somehal/src/arch/riscv32/clic.rs
+@@ -71,11 +71,21 @@ pub(super) fn route(source: usize, id: usize, hart: usize) {
+     }
+ }
+ 
+-/// 设置/清除目标 hart 的核间门铃。
+-pub(super) fn set_doorbell(hart: usize, pending: bool) {
+-    let reg = __io(CPU_FROM_CPU_PADDR + hart * 4) as *mut u32;
+-    // SAFETY: 门铃寄存器只写本板固定槽位；发布工作的屏障由调用方负责。
+-    unsafe { core::ptr::write_volatile(reg, pending as u32) }
++/// Slots 0/1 carry scheduler IPIs. Slots 2/3 carry timer notifications.
++pub(super) fn set_doorbell(slot: usize, pending: bool) {
++    assert!(slot < 4);
++    let reg = __io(CPU_FROM_CPU_PADDR + slot * 4) as *mut u32;
++    // SAFETY: HP_SYS has four aligned, permanently mapped 32-bit doorbells.
++    // Order memory publication before MMIO and ack before consuming work.
++    unsafe {
++        if pending {
++            core::arch::asm!("fence iorw, iorw", options(nostack));
++        }
++        core::ptr::write_volatile(reg, pending as u32);
++        if !pending {
++            core::arch::asm!("fence iorw, iorw", options(nostack));
++        }
++    }
+ }
+ 
+ pub(super) fn set_enabled(id: usize, enabled: bool) {
+@@ -114,14 +124,18 @@ pub(super) fn init_local(hart: usize) {
+         clic_writeb(id, INT_IE, 0);
+     }
+ 
+-    // 定时器输入：固件已配置属性，这里补使能。
+-    clic_writeb(super::irq::TIMER_CLIC_ID, INT_IE, 1);
++    // CPU 0 unmasks the comparator when it arms the first deadline.
++    clic_writeb(super::irq::TIMER_CLIC_ID, INT_IE, 0);
+ 
+     // 核间门铃：清挂起，路由到本 hart 的 CLIC 输入 16，再打开。
+     set_doorbell(hart, false);
+     route(CPU_DOORBELL_SOURCE + hart, super::irq::IPI_CLIC_ID, hart);
+     clic_writeb(super::irq::IPI_CLIC_ID, INT_IP, 0);
+-    clic_writeb(super::irq::IPI_CLIC_ID, INT_ATTR, ATTR_MODE_S | ATTR_TRIG_LEVEL);
++    clic_writeb(
++        super::irq::IPI_CLIC_ID,
++        INT_ATTR,
++        ATTR_MODE_S | ATTR_TRIG_LEVEL,
++    );
+     clic_writeb(super::irq::IPI_CLIC_ID, INT_CTL, CTL_MAX);
+     clic_writeb(super::irq::IPI_CLIC_ID, INT_IE, 1);
+ }
+diff --git a/platforms/somehal/src/arch/riscv32/irq.rs b/platforms/somehal/src/arch/riscv32/irq.rs
+index 59287472c89ba22014e7a0458c94665d91531d88..280615c6e77de513c7c2ccf6e8b962dfc9f9896c 100644
+--- a/platforms/somehal/src/arch/riscv32/irq.rs
++++ b/platforms/somehal/src/arch/riscv32/irq.rs
+@@ -3,10 +3,9 @@
+ //! 该板运行在 S 模式 CLIC 下，`scause` 的 [30:12] 位携带 CLIC 电平，
+ //! 正常原因号只占低 12 位，与 PLIC 机器上的原因号不同。
+ 
++use super::{clic, timer};
+ use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource};
+ 
+-use super::clic;
+-
+ /// `scause` 的中断标志位。
+ const INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
+ /// CLIC 模式下原因号的有效位。
+@@ -47,34 +46,20 @@ fn is_external(cause: usize) -> bool {
+     (clic::EXT_IRQ_BASE..clic::NR_IRQS).contains(&cause)
+ }
+ 
+-fn raw_sbi(text: &[u8]) {
+-    for &byte in text {
+-        // SAFETY: SBI DBCN console_write_byte (EID 0x4442434E, FID 2).
+-        unsafe {
+-            core::arch::asm!(
+-                "ecall",
+-                in("a0") byte as usize,
+-                in("a1") 0usize,
+-                in("a2") 0usize,
+-                in("a6") 2usize,
+-                in("a7") 0x4442_434Eusize,
+-                options(nostack),
+-            );
+-        }
+-    }
+-}
+-
+ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
+     if raw & INTERRUPT_BIT == 0 {
+         return None;
+     }
+     let cause = raw & CLIC_CAUSE_MASK;
+     let id = match cause {
+-        TIMER_CLIC_ID => systick_irq(),
+-        IPI_CLIC_ID => ipi_irq(),
+-        cause if is_external(cause) => {
+-            IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(cause as u32))
++        TIMER_CLIC_ID | timer::REMOTE_TICK | timer::REPROGRAM => {
++            if !timer::claim(cause) {
++                return None;
++            }
++            systick_irq()
+         }
++        IPI_CLIC_ID => ipi_irq(),
++        cause if is_external(cause) => IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(cause as u32)),
+         cause => {
+             warn!("unsupported CLIC interrupt input {cause}");
+             // 屏蔽未知输入，避免持续打断控制台。
+@@ -103,7 +88,6 @@ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
+     let hart = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(IrqError::InvalidCpu)?;
+     // 门铃只是 doorbell：先发布共享内存，再写 MMIO，避免 RVWMO 下目标
+     // hart 先观察到 MMIO 而看不到工作项。
+-    ax_cpu::barrier::data_fence();
+     clic::set_doorbell(hart, true);
+     Ok(())
+ }
+@@ -132,16 +116,8 @@ pub(super) fn set_enable(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+         UART_CLIC_ID => {
+             // 共享的 UART 中断在任一 CPU 上都能唤醒 TTY 读者，但矩阵路由
+             // 只存在于启动 hart 的块里，因此在非 CPU0 上不重复配置。
+-            raw_sbi(if enabled { b"[SE-en]" } else { b"[SE-dis]" });
+             let cpu = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
+-            info!(
+-                "somehal UART irq set_enable: enabled={} cpu={} hart={:?}",
+-                enabled,
+-                cpu,
+-                current_hart()
+-            );
+             if cpu != 0 {
+-                raw_sbi(b"[SE-skip]");
+                 return Ok(());
+             }
+             if enabled {
+@@ -185,6 +161,7 @@ pub(super) fn init_cpu(cpu_idx: usize) {
+         return;
+     };
+     clic::init_local(hart);
++    timer::init(cpu_idx, hart);
+     if cpu_idx == 0 {
+         // 启动 hart 负责 UART0：矩阵源只在它的块里建立路由。
+         // 先关掉固件可能打开的 UART RX 中断使能，避免内核 IRQ 动作尚未
+diff --git a/platforms/somehal/src/arch/riscv32/mod.rs b/platforms/somehal/src/arch/riscv32/mod.rs
+index cee22ccf7255571f445b948449fb823bcd9b77e7..837f9a8c3e91a61d57a71789cf8f1fabb4677572 100644
+--- a/platforms/somehal/src/arch/riscv32/mod.rs
++++ b/platforms/somehal/src/arch/riscv32/mod.rs
+@@ -10,6 +10,7 @@ use crate::{
+ 
+ mod clic;
+ mod irq;
++pub mod timer;
+ 
+ pub struct Plat;
+ 
+diff --git a/platforms/somehal/src/arch/riscv32/timer.rs b/platforms/somehal/src/arch/riscv32/timer.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..84ce2021385b51bcd869e82dc8842334623cc79a
+--- /dev/null
++++ b/platforms/somehal/src/arch/riscv32/timer.rs
+@@ -0,0 +1,109 @@
++//! ESP32-S31 has one SBI TIME comparator, owned by the boot hart.
++//! Each CPU still owns its scheduler clock event. CPU 1 asks CPU 0 to
++//! reprogram the comparator and receives a separate, level-triggered IRQ
++//! when its own absolute deadline expires.
++
++use ax_sync::RawSpinLock;
++use someboot::{SystimerArch, arch::Arch};
++
++use super::clic;
++pub use crate::boot_timer::{
++    CounterStability, ack, duration_to_ticks, elapsed, freq, requires_irq_quiesce,
++    scheduler_clock_stability, since_boot, ticks, ticks_to_duration, ticks64,
++};
++
++pub(super) const REMOTE_TICK: usize = 17;
++pub(super) const REPROGRAM: usize = 18;
++const TICK_SLOT: usize = 2;
++const REPROGRAM_SLOT: usize = 3;
++
++// Both CPUs publish under this IRQ-safe lock. Never hold it while invoking
++// firmware, a scheduler callback, or a cross-CPU notification. Only CPU 0
++// consumes deadlines and writes the comparator with local IRQs masked.
++static DEADLINES: RawSpinLock<[Option<u64>; 2]> = RawSpinLock::new([None; 2]);
++
++pub(super) fn init(cpu: usize, hart: usize) {
++    let (slot, input) = if cpu == 0 {
++        (REPROGRAM_SLOT, REPROGRAM)
++    } else {
++        (TICK_SLOT, REMOTE_TICK)
++    };
++    clic::set_doorbell(slot, false);
++    clic::route(clic::CPU_DOORBELL_SOURCE + slot, input, hart);
++    clic::set_enabled(input, true);
++}
++
++/// Initialize this hart before scheduler clock events are published.
++pub fn enable() {
++    if crate::cpu::current_cpu_idx() == Some(0) {
++        Arch::systimer_enable();
++    }
++}
++
++/// Only the boot CPU receives a hardware timer interrupt.
++pub fn irq_enable() {
++    if crate::cpu::current_cpu_idx() == Some(0) {
++        Arch::systimer_irq_enable();
++    }
++}
++
++fn program(deadline: Option<u64>) {
++    match deadline {
++        Some(ticks) => Arch::systimer_resume_oneshot(ticks),
++        None => Arch::systimer_cancel_oneshot(),
++    }
++}
++
++fn update(deadline: Option<u64>) {
++    assert!(!ax_cpu::interrupt::irqs_enabled());
++    let cpu = crate::cpu::current_cpu_idx().expect("clock event needs a bound CPU");
++    let next = {
++        let mut deadlines = DEADLINES.lock_irqsave();
++        deadlines[cpu] = deadline;
++        deadlines.iter().flatten().copied().min()
++    };
++    if cpu == 0 {
++        program(next);
++    } else {
++        clic::set_doorbell(REPROGRAM_SLOT, true);
++    }
++}
++
++/// Arm this CPU's next absolute clock event.
++pub fn set_next_event_at_ticks(deadline: u64) {
++    update(Some(deadline));
++}
++
++/// Resume a stopped event without disturbing a peer's pending timer.
++pub fn resume_oneshot_at_ticks(deadline: u64) {
++    update(Some(deadline));
++}
++
++/// Withdraw only this CPU's deadline.
++pub fn cancel_oneshot() {
++    update(None);
++}
++
++/// Acknowledge before observing the deadlines. A concurrent update is
++/// either visible to this pass or leaves a fresh doorbell for another pass.
++pub(super) fn claim(input: usize) -> bool {
++    if input == REMOTE_TICK {
++        clic::set_doorbell(TICK_SLOT, false);
++        return true;
++    }
++    if input == REPROGRAM {
++        clic::set_doorbell(REPROGRAM_SLOT, false);
++    }
++    let now = ticks64();
++    let (local, remote, next) = {
++        let mut deadlines = DEADLINES.lock_irqsave();
++        let local = deadlines[0].take_if(|t| *t <= now).is_some();
++        let remote = deadlines[1].take_if(|t| *t <= now).is_some();
++        (local, remote, deadlines.iter().flatten().copied().min())
++    };
++    program(next);
++    if remote {
++        clic::set_doorbell(TICK_SLOT, true);
++    }
++    local
++}
+diff --git a/platforms/somehal/src/arch/x86_64/timer.rs b/platforms/somehal/src/arch/x86_64/timer.rs
+index 9030c92606f4b8dcd2551debb5feb8400478967c..80e6b6b56394c8c5f40617bed9e02a8451e2c4b5 100644
+--- a/platforms/somehal/src/arch/x86_64/timer.rs
++++ b/platforms/somehal/src/arch/x86_64/timer.rs
+@@ -6,7 +6,7 @@
+ 
+ use core::{num::NonZeroU64, time::Duration};
+ 
+-pub use someboot::timer::{CounterStability, ticks};
++pub use someboot::timer::{CounterStability, ticks, ticks64};
+ use x86_apic_driver::{X86LocalApic, local_apic::cpu_has_tsc_deadline};
+ 
+ use super::lapic::{
+diff --git a/platforms/somehal/src/boot_timer.rs b/platforms/somehal/src/boot_timer.rs
+index 268d35a04942c53090975be55073662fe9ae841a..d5c8799efc6f966f12be183854f817752b3b7b90 100644
+--- a/platforms/somehal/src/boot_timer.rs
++++ b/platforms/somehal/src/boot_timer.rs
+@@ -6,7 +6,7 @@
+ // The counter domain stays in someboot, which owns the hardware counter.
+ pub use someboot::timer::{
+     CounterStability, duration_to_ticks, elapsed, freq, scheduler_clock_stability, since_boot,
+-    ticks, ticks_to_duration,
++    ticks, ticks_to_duration, ticks64,
+ };
+ use someboot::{SystimerArch, arch::Arch};
+ 
+diff --git a/platforms/somehal/src/lib.rs b/platforms/somehal/src/lib.rs
+index 1d05466239fee7d617e9f5b39e765b9fd40afff5..315640c81144e6c2a111a9e66907deba80ead583 100644
+--- a/platforms/somehal/src/lib.rs
++++ b/platforms/somehal/src/lib.rs
+@@ -84,13 +84,13 @@ pub use someboot::{
+ /// ```
+ pub use somehal_macros::somehal_secondary_entry as secondary_entry;
+ 
+-#[cfg(target_arch = "x86_64")]
++#[cfg(any(target_arch = "x86_64", target_arch = "riscv32"))]
+ pub use crate::arch::timer;
+ // The system-timer surface differs by where the timer lives: on x86_64 it is
+ // inside the local APIC and armed by the interrupt-controller driver in
+ // `arch::x86_64::timer`; other architectures arm it through someboot's
+ // `SystimerArch` capability.
+-#[cfg(not(target_arch = "x86_64"))]
++#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv32")))]
+ pub use crate::boot_timer as timer;
+ use crate::common::PlatOp;
+ 
