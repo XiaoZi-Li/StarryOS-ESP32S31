@@ -13,3 +13,8 @@
 
 # Verify the same checksums from a Windows checkout in WSL.
 SHA256SUMS text eol=lf
+# Executables copied into ext2 must retain a valid shebang in a Windows checkout.
+tools/rootfs/* text eol=lf
+tools/web/cgi-bin/* text eol=lf
+tools/web/tgoskits.html text eol=lf
+tools/qemu-rv32/init text eol=lf

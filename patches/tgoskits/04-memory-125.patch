@@ -1,0 +1,504 @@
+diff --git a/.agents/skills/arch-platform-porting/references/boot-debugging.md b/.agents/skills/arch-platform-porting/references/boot-debugging.md
+index 5ec0fa6..708ba7a 100644
+--- a/.agents/skills/arch-platform-porting/references/boot-debugging.md
++++ b/.agents/skills/arch-platform-porting/references/boot-debugging.md
+@@ -364,6 +364,8 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标
+ - 检查 `exec` 栈时把 `argc`、两组指针及其终止项、所有辅助向量项与 `AT_NULL` 按目标字节宽度一起计入。用不同参数个数的程序验证入口栈 16 字节对齐，包含无附加参数的 `ps`。
+ - S31 的双核启动元数据按 32 字节记录发布。启动阶段的 CPU 间可见性由 someboot 负责。设备 DMA 通过 KlibDma 进入 somehal，对 PSRAM 使用独占的 64 字节整行和厂商 SBI 操作 1、2、3。不要把整行失效前提施加到副核启动记录上。
+ - CoreBoard-1 上 GMAC 矩阵源 98 路由到 CLIC 36。核对 PSRAM 读回、YT8531 延迟寄存器、协商速率、SRAM 环、eth0 地址，再从直连主机验证实际收发。链路灯不能证明队列收到中断。
++- RV32 应选择自己的链接脚本。检查 ELF 中 STACK_SIZE 为 0x20000，双核区域的启动串口记录为 0x42000。普通工作线程 32 KiB，用户异常和系统调用保持独立 64 KiB 栈。以同时运行网络服务时的剩余物理页和栈保护结果为准。
++- 直装 Dropbear 的网络根盘从 0x508e0000 开始，长 0x21f000，保留 0x50b00000 的结束边界。老 loader 只整段复制，日志中旧的 0x50900000 不能当作实际挂载地址。确认内核挂载日志和根盘大小同时匹配。
+
+ ## Banana Pi BPI-SM10（K3）
+
+diff --git a/net/ax-net/src/lib.rs b/net/ax-net/src/lib.rs
+index a85e74b..79f97b0 100644
+--- a/net/ax-net/src/lib.rs
++++ b/net/ax-net/src/lib.rs
+@@ -736,8 +736,21 @@ pub fn init_vsock(
+     device::init_vsock_device(vsock_devs, registrar, owner_cpu, active_cpus.topology_len())
+ }
+
++#[cfg(target_arch="riscv32")]
++static PROTOCOL_ROUNDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++#[cfg(target_arch="riscv32")]
++static IMMEDIATE_ROUNDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++
++/// Sample protocol poll count and zero-delay waits on memory-constrained RV32.
++#[cfg(target_arch="riscv32")]
++pub fn protocol_counters() -> (u32,u32) {
++    (PROTOCOL_ROUNDS.load(Ordering::Relaxed),IMMEDIATE_ROUNDS.load(Ordering::Relaxed))
++}
++
+ fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
+     loop {
++        #[cfg(target_arch="riscv32")]
++        PROTOCOL_ROUNDS.fetch_add(1,Ordering::Relaxed);
+         let more = get_service().poll(&mut SOCKET_SET.inner.lock());
+         if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
+             // The protocol executor runs on the protocol owner CPU, and the
+@@ -1048,6 +1061,10 @@ fn protocol_executor_main() {
+     let mut budget = ProtocolPollBudget::new(ax_hal::time::monotonic_time_nanos());
+     loop {
+         if let Some(delay) = next_poll_delay() {
++            #[cfg(target_arch="riscv32")]
++            if delay.is_zero() {
++                IMMEDIATE_ROUNDS.fetch_add(1,Ordering::Relaxed);
++            }
+             let _ = PROTOCOL_POLL.wait_timeout(delay);
+         } else {
+             PROTOCOL_POLL.wait();
+diff --git a/os/StarryOS/kernel/src/mm/aspace/lifecycle.rs b/os/StarryOS/kernel/src/mm/aspace/lifecycle.rs
+index 9901fa9..34f161c 100644
+--- a/os/StarryOS/kernel/src/mm/aspace/lifecycle.rs
++++ b/os/StarryOS/kernel/src/mm/aspace/lifecycle.rs
+@@ -29,6 +29,7 @@ mod lazy_reclaim_axtest;
+ mod populate;
+ pub(crate) use populate::PopulateAccess;
+
++mod pressure;
+ mod retry;
+ use retry::LazyReclaimRetry;
+
+@@ -1053,13 +1054,13 @@ impl MmPin {
+     ) -> FaultResult {
+         let plan = {
+             let mut aspace = self.0.aspace.lock();
+-            if available < ax_runtime::hal::mem::total_ram_size() / 8 {
++            if let Some(scan) = pressure::Budget::current().direct_scan(available) {
+                 // Couple reclaim to allocation when the background worker
+                 // cannot keep up. Scan only this MM and only one bounded
+                 // anonymous batch: user-copy faults may already hold file
+                 // locks, so invoking file-cache reclaim here could deadlock.
+                 // Take the fault preimage after any swap epoch publication.
+-                if let Err(error) = aspace.swap_out_batch(128) {
++                if let Err(error) = aspace.swap_out_batch(scan) {
+                     debug!(
+                         "direct anonymous swap for MM {} deferred: {error}",
+                         self.id().get()
+@@ -1657,7 +1658,7 @@ pub fn spawn_reclaimer_task() {
+ // The bounded pass and sleep belong to one implementation. Runtime tests use
+ // the same worker with a stop condition and fixed affinity for isolation.
+ fn run_reclaimer(mut stop: impl FnMut() -> bool) {
+-    let total = ax_runtime::hal::mem::total_ram_size();
++    let budget = pressure::Budget::current();
+     let mut pressure = false;
+     while !stop() {
+         let _ = ax_mm::retry_kernel_virtual_quarantines(16);
+@@ -1671,16 +1672,13 @@ fn run_reclaimer(mut stop: impl FnMut() -> bool) {
+             }
+         }
+         let available = ax_alloc::global_allocator().available_bytes();
+-        if available < total / 4 {
+-            pressure = true;
+-        } else if available >= total / 3 {
+-            pressure = false;
+-        }
++        pressure = budget.under_pressure(available, pressure);
+         if pressure {
+             // Clean cache is cheaper than compressing anonymous working sets.
+-            let clean = ax_alloc::try_page_reclaim(256);
++            let clean = ax_alloc::try_page_reclaim(budget.clean_target(available));
++            let scan = budget.swap_scan(clean, ax_alloc::global_allocator().available_bytes());
+             let swapped = reclaim_registered_items(
+-                128,
++                scan,
+                 8,
+                 &SWAP_SCAN_CURSOR,
+                 next_registered_mm_after,
+diff --git a/os/StarryOS/kernel/src/mm/aspace/lifecycle/pressure.rs b/os/StarryOS/kernel/src/mm/aspace/lifecycle/pressure.rs
+new file mode 100644
+index 0000000..7c16942
+--- /dev/null
++++ b/os/StarryOS/kernel/src/mm/aspace/lifecycle/pressure.rs
+@@ -0,0 +1,107 @@
++//! Reclaim watermarks for small physical pools shared with network services.
++//!
++//! A proportional reserve can exceed the memory left after the kernel, DMA,
++//! thread stacks and two listeners have started. On RV32 keep an absolute
++//! working reserve instead. Keep background, foreground and stop thresholds
++//! separate so a fault does not immediately evict the page it just restored.
++
++use ax_memory_addr::PAGE_SIZE_4K as PAGE;
++
++pub(super) struct Budget {
++    direct: usize,
++    low: usize,
++    stop: usize,
++    small: bool,
++}
++
++impl Budget {
++    pub(super) fn current() -> Self {
++        Self::new(
++            ax_runtime::hal::mem::total_ram_size(),
++            cfg!(target_arch = "riscv32"),
++        )
++    }
++
++    fn new(total: usize, rv32: bool) -> Self {
++        let small = rv32 && total <= 16 * 1024 * 1024;
++        if small {
++            // Leave room for a 16-page user trap stack and an allocation
++            // of the same order while the reclaim worker is being scheduled.
++            Self {
++                direct: (total / 8).min(16 * PAGE),
++                low: (total / 4).min(40 * PAGE),
++                stop: (total / 3).min(64 * PAGE),
++                small,
++            }
++        } else {
++            Self {
++                direct: total / 8,
++                low: total / 4,
++                stop: total / 3,
++                small,
++            }
++        }
++    }
++
++    pub(super) fn direct_scan(&self, available: usize) -> Option<usize> {
++        (available < self.direct).then_some(if self.small { 8 } else { 128 })
++    }
++
++    pub(super) fn under_pressure(&self, available: usize, was_low: bool) -> bool {
++        available < if was_low { self.stop } else { self.low }
++    }
++
++    pub(super) fn clean_target(&self, available: usize) -> usize {
++        if self.small {
++            self.stop.saturating_sub(available).div_ceil(PAGE).min(16)
++        } else {
++            256
++        }
++    }
++
++    pub(super) fn swap_scan(&self, clean: usize, available: usize) -> usize {
++        if !self.small {
++            return 128;
++        }
++        // Recheck after clean reclaim. Reclaiming a single unmapped page is
++        // preferable to repeatedly taking a batch from the active processes.
++        if available >= self.low || clean != 0 {
++            return 0;
++        }
++        self.low.saturating_sub(available).div_ceil(PAGE).min(8)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn live_server_reserve_does_not_evict_the_active_working_set() {
++        let budget = Budget::new(5728 * 1024, true);
++        // Trace from the SSH workload, including recovery from a brief dip.
++        let mut pressure = false;
++        for (pages, expected) in [
++            (183, false),
++            (72, false),
++            (40, false),
++            (39, true),
++            (52, true),
++            (64, false),
++        ] {
++            pressure = budget.under_pressure(pages * PAGE, pressure);
++            assert_eq!(pressure, expected);
++            assert_eq!(budget.direct_scan(pages * PAGE), None);
++        }
++        assert_eq!(budget.swap_scan(3, 30 * PAGE), 0);
++        assert_eq!(budget.swap_scan(0, 40 * PAGE), 0);
++        assert_eq!(budget.swap_scan(0, 39 * PAGE), 1);
++        assert_eq!(budget.swap_scan(0, 10 * PAGE), 8);
++        assert_eq!(budget.clean_target(63 * PAGE), 1);
++        assert_eq!(budget.direct_scan(0), Some(8));
++        let regular = Budget::new(5728 * 1024, false);
++        assert!(regular.under_pressure(183 * PAGE, false));
++        assert_eq!(regular.direct_scan(72 * PAGE), Some(128));
++        assert_eq!(regular.swap_scan(3, 30 * PAGE), 128);
++    }
++}
+diff --git a/os/StarryOS/kernel/src/pseudofs/proc.rs b/os/StarryOS/kernel/src/pseudofs/proc.rs
+index 5aa2a3a..227b910 100644
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -2202,6 +2202,9 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
+         "s31json",
+         SimpleFile::new_regular(fs.clone(), || {
+             let [rx, rb, tx, tb, irq] = ax_driver::net::esp32s31::counters();
++            let (polls,immediate) = ax_net::protocol_counters();
++            let (_, compressed, page_ins, page_outs) = crate::mm::swap_usage();
++            let [io,wait,net,futex,clock,other,faults,user_irqs,exc] = crate::task::s31_activity::snapshot();
+             let up = monotonic_time();
+             let allocator = ax_alloc::global_allocator();
+             let usage = allocator.usages();
+@@ -2209,7 +2212,10 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
+                 "{{\"uptime\":{}.{:02},\"free_pages\":{},\"procs\":{},\"ticks\":{},\"instret\":{},\
+                  \"mem\":\"RustHeap: {}, VirtMem: {}, PageCache: {}, PageTable: \
+                  {}\",\"rx_packets\":{rx},\"rx_bytes\":{rb},\"tx_packets\":{tx},\"tx_bytes\":{tb},\
+-                 \"irq\":{irq}}}\n",
++                 \"irq\":{irq},\"swap_bytes\":{compressed},\"page_ins\":{page_ins},\"page_outs\":{page_outs},\
++                 \"polls\":{polls},\"immediate\":{immediate},\
++                 \"io\":{io},\"wait\":{wait},\"net\":{net},\"futex\":{futex},\"clock\":{clock},\
++                 \"other\":{other},\"faults\":{faults},\"user_irqs\":{user_irqs},\"exc\":{exc}}}\n",
+                 up.as_secs(),
+                 up.subsec_millis() / 10,
+                 allocator.available_pages(),
+diff --git a/os/StarryOS/kernel/src/task/user.rs b/os/StarryOS/kernel/src/task/user.rs
+index f638984..e64504b 100644
+--- a/os/StarryOS/kernel/src/task/user.rs
++++ b/os/StarryOS/kernel/src/task/user.rs
+@@ -21,6 +21,35 @@ use crate::{
+     syscall::{SyscallRestart, handle_syscall, syscall_allows_signal_restart},
+ };
+
++#[cfg(target_arch = "riscv32")]
++/// Board-wide trap counts. No allocation, logging, or locks on user return.
++pub(crate) mod s31_activity {
++    use core::sync::atomic::{AtomicU32, Ordering};
++    use super::ReturnReason;
++    static TRAPS: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
++
++    pub(super) fn record(reason: &ReturnReason, number: usize) {
++        let bin = match reason {
++            ReturnReason::Syscall => match number {
++                63..=70 => 0, // file I/O
++                72 | 73 | 413 | 414 | 22 => 1, // multiplexing
++                198..=212 | 242 | 269 => 2, // network
++                98 | 422 => 3, // futex
++                113 | 403 => 4, // clock_gettime
++                _ => 5,
++            },
++            ReturnReason::PageFault(..) => 6,
++            ReturnReason::Interrupt => 7,
++            _ => 8,
++        };
++        TRAPS[bin].fetch_add(1,Ordering::Relaxed);
++    }
++
++    pub(crate) fn snapshot() -> [u32; 9] {
++        core::array::from_fn(|i| TRAPS[i].load(Ordering::Relaxed))
++    }
++}
++
+ fn handle_user_page_fault(
+     thread: &Thread,
+     address: VirtAddr,
+@@ -140,6 +169,8 @@ pub fn new_user_task(
+             let saved_a0 = uctx.arg0();
+             let saved_sysno = uctx.sysno();
+             let continuation_ip = uctx.ip();
++            #[cfg(target_arch="riscv32")]
++            s31_activity::record(&reason, saved_sysno);
+             let is_syscall = matches!(reason, ReturnReason::Syscall);
+             let mut syscall_restart = SyscallRestart::Allowed;
+
+diff --git a/os/arceos/modules/axruntime/src/fs/block.rs b/os/arceos/modules/axruntime/src/fs/block.rs
+index 1bffed4..32f8dd3 100644
+--- a/os/arceos/modules/axruntime/src/fs/block.rs
++++ b/os/arceos/modules/axruntime/src/fs/block.rs
+@@ -404,12 +404,12 @@ pub(super) fn init(bootargs: Option<&str>) {
+     info!("host root selected: {kind:?}");
+ }
+
+-/// 加载器把 ext2 根盘放在 PSRAM 0x5090_0000（与 someboot 的 BOARD_INITRAMFS 一致）。
++/// The ext2 image starts at the base of someboot BOARD_INITRAMFS.
+ /// RV32 直接以物理内存块设备挂载 ext4，不经过 IRQ/DMA 驱动的 rdif-block 运行时。
+ #[cfg(target_arch = "riscv32")]
+-const ESP32S31_ROOTFS_BASE: usize = 0x5090_0000;
++const ESP32S31_ROOTFS_BASE: usize = 0x508e_0000;
+ #[cfg(target_arch = "riscv32")]
+-const ESP32S31_ROOTFS_SIZE: usize = 0x1ff_000;
++const ESP32S31_ROOTFS_SIZE: usize = 0x21f_000;
+ #[cfg(target_arch = "riscv32")]
+ const ESP32S31_ROOTFS_BLOCK_SIZE: usize = 512;
+
+diff --git a/platforms/someboot/build.rs b/platforms/someboot/build.rs
+index f91a221..6757262 100644
+--- a/platforms/someboot/build.rs
++++ b/platforms/someboot/build.rs
+@@ -170,11 +170,10 @@ impl Build {
+
+     fn prepare_riscv32(&mut self) {
+         // ESP32-S31：板载加载器把镜像放到 PSRAM 0x5000_0000，内核恒等映射。
+-        self.kernel_paddr =
+-            env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x5000_0000);
++        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x5000_0000);
+         self.kernel_vaddr = self.kernel_paddr;
+
+-        self.write_linker_script(LinkerArch::Riscv64);
++        self.write_linker_script(LinkerArch::Riscv32);
+     }
+
+     fn write_linker_script(&self, arch: LinkerArch) {
+diff --git a/platforms/someboot/build_support/linker.rs b/platforms/someboot/build_support/linker.rs
+index e42e6ca..1bcc49a 100644
+--- a/platforms/someboot/build_support/linker.rs
++++ b/platforms/someboot/build_support/linker.rs
+@@ -3,6 +3,7 @@ pub enum LinkerArch {
+     Aarch64,
+     Loongarch64,
+     X86_64,
++    Riscv32,
+     Riscv64,
+ }
+
+@@ -148,7 +149,7 @@ const X86_64_REPLACEMENTS: &[(&str, &str)] = &[
+     ("${discard_dynamic_extra}", "*(.eh_frame)"),
+ ];
+
+-const RISCV64_REPLACEMENTS: &[(&str, &str)] = &[
++const RISCV_REPLACEMENTS: &[(&str, &str)] = &[
+     ("${text_output}", ""),
+     ("${rodata_extra}", "*(.srodata .srodata.*)"),
+     ("${data_extra}", ""),
+@@ -212,6 +213,7 @@ pub fn source_paths() -> Vec<&'static str> {
+         LinkerArch::Aarch64.template().path,
+         LinkerArch::Loongarch64.template().path,
+         LinkerArch::X86_64.template().path,
++        LinkerArch::Riscv32.template().path,
+         LinkerArch::Riscv64.template().path,
+     ];
+     paths.extend(FRAGMENTS.iter().map(|(path, ..)| *path));
+@@ -228,7 +230,7 @@ impl LinkerArch {
+         match self {
+             Self::Aarch64 | Self::Loongarch64 => "\ttls PT_TLS FLAGS(4);\t/* R__ */",
+             Self::X86_64 => "    tls PT_TLS FLAGS(4);",
+-            Self::Riscv64 => "",
++            Self::Riscv32 | Self::Riscv64 => "",
+         }
+     }
+
+@@ -249,10 +251,15 @@ impl LinkerArch {
+                 content: include_str!("../src/arch/x86_64/link.ld"),
+                 replacements: X86_64_REPLACEMENTS,
+             },
++            LinkerArch::Riscv32 => LinkerTemplate {
++                path: "src/arch/riscv32/link.ld",
++                content: include_str!("../src/arch/riscv32/link.ld"),
++                replacements: RISCV_REPLACEMENTS,
++            },
+             LinkerArch::Riscv64 => LinkerTemplate {
+                 path: "src/arch/riscv64/link.ld",
+                 content: include_str!("../src/arch/riscv64/link.ld"),
+-                replacements: RISCV64_REPLACEMENTS,
++                replacements: RISCV_REPLACEMENTS,
+             },
+         }
+     }
+diff --git a/platforms/someboot/src/arch/riscv32/link.ld b/platforms/someboot/src/arch/riscv32/link.ld
+index fdad0d8..5594e39 100644
+--- a/platforms/someboot/src/arch/riscv32/link.ld
++++ b/platforms/someboot/src/arch/riscv32/link.ld
+@@ -1,6 +1,6 @@
++/* Set the S31 stack budget before the generic PROVIDE fallback. */
++STACK_SIZE = 0x20000;
+ ${ld_defaults}
+-/* 本板内存紧张：每 CPU 启动栈 128 KiB 足够，默认 256 KiB 浪费 512 KiB。 */
+-STACK_SIZE = 0x0002_0000;
+ VM_LOAD_ADDRESS = ${kernel_load_vaddr};
+
+ OUTPUT_ARCH(riscv)
+diff --git a/platforms/someboot/src/arch/riscv32/mod.rs b/platforms/someboot/src/arch/riscv32/mod.rs
+index 821f2a6..a07dd1e 100644
+--- a/platforms/someboot/src/arch/riscv32/mod.rs
++++ b/platforms/someboot/src/arch/riscv32/mod.rs
+@@ -34,8 +34,8 @@ const USER_SPACE_SIZE: usize = 1usize << 30;
+
+ /// 内核可管理的 PSRAM。0x50E8_0000 起是固件堆，OpenSBI 装在 0x50F0_0000。
+ pub(crate) const BOARD_RAM: Range<usize> = 0x5000_0000..0x50E8_0000;
+-/// 部署载荷布局：内核槽固定 9 MiB，ext2 根盘跟在 0x5090_0000。
+-pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x5090_0000..0x50B0_0000;
++/// The loader copies a contiguous window. Reserve the 2172 KiB rootfs and its trailing page.
++pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x508e_0000..0x50B0_0000;
+ /// 映射设备窗口的虚拟基址：`__io(paddr) = paddr - 0x1000_0000 + 0x6000_0000`。
+ const _: () = assert!(addrspace::IO_VADDR_BASE == 0x6000_0000);
+
+diff --git a/platforms/someboot/tests/linker_templates.rs b/platforms/someboot/tests/linker_templates.rs
+index fa10689..8731ab0 100644
+--- a/platforms/someboot/tests/linker_templates.rs
++++ b/platforms/someboot/tests/linker_templates.rs
+@@ -70,6 +70,7 @@ fn renders_common_symbols_for_all_arches() {
+         LinkerArch::Aarch64,
+         LinkerArch::Loongarch64,
+         LinkerArch::X86_64,
++        LinkerArch::Riscv32,
+         LinkerArch::Riscv64,
+     ] {
+         let script = render_linker_script(arch, CONFIG);
+@@ -115,19 +116,29 @@ fn preserves_arch_specific_linker_contracts() {
+
+ #[test]
+ fn riscv_boot_stack_is_aligned_for_the_cpu_identity_record() {
+-    let script = render_linker_script(LinkerArch::Riscv64, CONFIG);
+-    let stack_prefix = script
+-        .split_once("        __cpu0_stack = .;")
+-        .expect("RISC-V linker script must define the primary boot stack")
+-        .0
+-        .rsplit_once("        /* CPU stacks */")
+-        .expect("RISC-V boot stack must remain in the common BSS layout")
+-        .1;
++    for arch in [LinkerArch::Riscv32, LinkerArch::Riscv64] {
++        let script = render_linker_script(arch, CONFIG);
++        if arch == LinkerArch::Riscv32 {
++            let stack = script
++                .find("STACK_SIZE = 0x20000;")
++                .expect("RV32 boot stack override");
++            assert!(stack < script.find("PROVIDE(STACK_SIZE").unwrap());
++        } else {
++            assert!(!script.contains("STACK_SIZE = 0x20000;"));
++        }
++        let stack_prefix = script
++            .split_once("        __cpu0_stack = .;")
++            .expect("RISC-V linker script must define the primary boot stack")
++            .0
++            .rsplit_once("        /* CPU stacks */")
++            .expect("RISC-V boot stack must remain in the common BSS layout")
++            .1;
+
+-    assert!(
+-        stack_prefix.contains(". = ALIGN(PAGE_SIZE);"),
+-        "the stack-resident RISC-V CpuBootInfoV1 requires an aligned stack top"
+-    );
++        assert!(
++            stack_prefix.contains(". = ALIGN(PAGE_SIZE);"),
++            "the stack-resident RISC-V CpuBootInfoV1 requires an aligned stack top"
++        );
++    }
+ }
+
+ #[test]
+@@ -136,6 +147,7 @@ fn omits_tls_program_header_and_sections_when_kernel_tls_is_disabled() {
+         LinkerArch::Aarch64,
+         LinkerArch::Loongarch64,
+         LinkerArch::X86_64,
++        LinkerArch::Riscv32,
+         LinkerArch::Riscv64,
+     ] {
+         let script = render_linker_script(arch, NO_TLS_CONFIG);
+@@ -154,6 +166,7 @@ fn preserves_tls_sections_when_kernel_tls_is_enabled() {
+         LinkerArch::Aarch64,
+         LinkerArch::Loongarch64,
+         LinkerArch::X86_64,
++        LinkerArch::Riscv32,
+         LinkerArch::Riscv64,
+     ] {
+         let script = render_linker_script(arch, CONFIG);
+diff --git a/scripts/axbuild/src/starry/config/presets/esp32s31.rs b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+index 5972199..efa2011 100644
+--- a/scripts/axbuild/src/starry/config/presets/esp32s31.rs
++++ b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+@@ -11,9 +11,9 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
+             // ESP32-S31 只有两个 hart：加载器启动 hart 1，OpenSBI 接管 hart 0。
+             max_cpu_num: Some(2),
+             runtime: ax_config::RuntimeOptions {
+-                // PSRAM 只有 14.5 MiB，内核镜像占 8.7 MiB，默认 256 KiB 内核栈
+-                // 会让调度器初始化在 3～5 MiB 堆上直接 OOM。
+-                task_stack_size: Some(0x1_0000),
++                // Worker stacks share the limited S31 heap with TCP and page cache.
++                // User trap stacks have a separate 64 KiB budget in starry-kernel.
++                task_stack_size: Some(0x8000),
+                 ..CommonDefaults::DEFAULT.runtime
+             },
+             ..CommonDefaults::DEFAULT

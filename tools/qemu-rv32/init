@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+echo RV32_USERSHELL_STARTED
+test "$(uname -m)" = riscv32
+test "$(uname -s)" = Linux
+mkdir -p /tmp/rv32
+cd /tmp/rv32
+echo s31-test > log
+test "$(cat log)" = s31-test
+printf 'b\na\nc\n' > list
+test "$(sort list | head -n 1)" = a
+test "$(grep b list | wc -l)" -eq 1
+/bin/sh -c 'exit 7' && exit 1 || test "$?" -eq 7
+sleep 1 &
+p=$!
+wait "$p"
+test "$(pwd)" = /tmp/rv32
+echo RV32_FILES_PIPE_EXIT_WAIT_OK
+uname -a
+head -n 3 /proc/meminfo
+echo RV32_STARRY_DONE
+exec /bin/busybox poweroff -f

@@ -1,0 +1,152 @@
+diff --git a/os/StarryOS/kernel/src/file/mod.rs b/os/StarryOS/kernel/src/file/mod.rs
+index c516b67..f410d99 100644
+--- a/os/StarryOS/kernel/src/file/mod.rs
++++ b/os/StarryOS/kernel/src/file/mod.rs
+@@ -403,16 +403,37 @@ impl FileSlot {
+     }
+ }
+
++type SlotArray = FlattenObjects<FileSlot, AX_FILE_LIMIT>;
++
++#[cfg(target_arch = "riscv32")]
++type FileEntries = alloc::boxed::Box<SlotArray>;
++#[cfg(not(target_arch = "riscv32"))]
++type FileEntries = SlotArray;
++
++// On RV32 the 1024 descriptors must never be passed by value through the
++// syscall dispatcher or fork. Bound even a non-elided initialization copy
++// to this leaf, keeping reservations allocation-free once the table exists.
++#[cfg(target_arch = "riscv32")]
++#[inline(never)]
++fn empty_file_entries() -> FileEntries {
++    alloc::boxed::Box::new(SlotArray::new())
++}
++
++#[cfg(not(target_arch = "riscv32"))]
++fn empty_file_entries() -> FileEntries {
++    SlotArray::new()
++}
++
+ /// Installed descriptors and private reservations in one shared file table.
+ pub struct FileTable {
+-    entries: FlattenObjects<FileSlot, AX_FILE_LIMIT>,
++    entries: FileEntries,
+     generation: Arc<AtomicUsize>,
+ }
+
+ impl FileTable {
+     pub fn new() -> Self {
+         Self {
+-            entries: FlattenObjects::new(),
++            entries: empty_file_entries(),
+             generation: Arc::new(AtomicUsize::new(0)),
+         }
+     }
+@@ -534,7 +555,7 @@ impl FileTable {
+
+ impl Clone for FileTable {
+     fn clone(&self) -> Self {
+-        let mut entries = FlattenObjects::new();
++        let mut entries = empty_file_entries();
+         // A copied table inherits only installed files, not the slots owned by
+         // syscalls that are still preparing in the original shared table.
+         for fd in self.ids() {
+diff --git a/os/StarryOS/kernel/src/file/pipe.rs b/os/StarryOS/kernel/src/file/pipe.rs
+index 3e6eae8..5b5b903 100644
+--- a/os/StarryOS/kernel/src/file/pipe.rs
++++ b/os/StarryOS/kernel/src/file/pipe.rs
+@@ -33,7 +33,13 @@ use crate::{
+
+ mod named;
+
+-const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
++// At least two slots let writers progress while the reader holds a
++// partially consumed buffer. Preserve PIPE_BUF atomicity and F_SETPIPE_SZ.
++const RING_BUFFER_INIT_SIZE: usize = if cfg!(target_arch = "riscv32") {
++    2 * PIPE_BUF
++} else {
++    16 * PIPE_BUF
++};
+
+ const RING_BUFFER_MAX_SIZE: usize = 1024 * 1024; // 1 MiB
+
+@@ -678,15 +684,15 @@ impl PipeReadiness {
+ }
+
+ impl PipeState {
+-    fn empty() -> Self {
+-        Self {
+-            buffer: HeapRb::new(RING_BUFFER_INIT_SIZE),
++    fn try_empty() -> StarryResult<Self> {
++        Ok(Self {
++            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE).map_err(|_| StarryError::NoMemory)?,
+             buffers: VecDeque::new(),
+             readers: 0,
+             writers: 0,
+             reader_generation: 0,
+             writer_generation: 0,
+-        }
++        })
+     }
+
+     fn add_endpoint(&mut self, access: PipeAccess) {
+@@ -852,8 +858,14 @@ impl Drop for Pipe {
+ }
+
+ impl Pipe {
++    #[cfg(all(test, axtest))]
+     pub fn new() -> (Pipe, Pipe) {
+-        let mut state = PipeState::empty();
++        Self::try_new().expect("failed to allocate pipe buffer")
++    }
++
++    /// Allocate the ring before publishing either endpoint to the file table.
++    pub fn try_new() -> StarryResult<(Pipe, Pipe)> {
++        let mut state = PipeState::try_empty()?;
+         state.add_endpoint(PipeAccess::ReadWrite);
+         let shared = Arc::new(Shared::new(state));
+         let read_end = Pipe {
+@@ -868,7 +880,7 @@ impl Pipe {
+             non_blocking: AtomicBool::new(false),
+             named: None,
+         };
+-        (read_end, write_end)
++        Ok((read_end, write_end))
+     }
+
+     /// Opens another file description for the same pipe endpoint.
+@@ -1517,7 +1529,7 @@ impl Pipe {
+ fn pipe_resize_rounding_and_state_rules_hold_for_test() -> bool {
+     let (read_end, _write_end) = Pipe::new();
+
+-    // Initial capacity is the default 64 KiB ring buffer.
++    // Initial capacity is the platform's initial ring capacity.
+     let initial_capacity = read_end.capacity();
+
+     // Newly allocated pipe has one reader and one writer.
+diff --git a/os/StarryOS/kernel/src/file/pipe/named.rs b/os/StarryOS/kernel/src/file/pipe/named.rs
+index 0aa823c..cd01329 100644
+--- a/os/StarryOS/kernel/src/file/pipe/named.rs
++++ b/os/StarryOS/kernel/src/file/pipe/named.rs
+@@ -87,7 +87,7 @@ impl Pipe {
+                 if access == PipeAccess::Write && nonblocking {
+                     return Err(StarryError::NoSuchDeviceOrAddress);
+                 }
+-                let shared = Arc::new(Shared::new(PipeState::empty()));
++                let shared = Arc::new(Shared::new(PipeState::try_empty()?));
+                 registry.channels.insert(key, Arc::downgrade(&shared));
+                 shared
+             }
+diff --git a/os/StarryOS/kernel/src/syscall/fs/pipe.rs b/os/StarryOS/kernel/src/syscall/fs/pipe.rs
+index 014dd08..f988a45 100644
+--- a/os/StarryOS/kernel/src/syscall/fs/pipe.rs
++++ b/os/StarryOS/kernel/src/syscall/fs/pipe.rs
+@@ -31,7 +31,7 @@ pub fn sys_pipe2(
+     })?;
+
+     let cloexec = flags.contains(PipeFlags::CLOEXEC);
+-    let (read_end, write_end) = Pipe::new();
++    let (read_end, write_end) = Pipe::try_new()?;
+     if flags.contains(PipeFlags::NONBLOCK) {
+         read_end.set_nonblocking(true)?;
+         write_end.set_nonblocking(true)?;

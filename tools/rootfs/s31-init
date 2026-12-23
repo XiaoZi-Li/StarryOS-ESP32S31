@@ -1,0 +1,8 @@
+#!/bin/sh
+# PID 1 for the tgoskits S31 image. Keep the console even if a service exits.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/
+umask 077
+httpd -f -p 80 -h /www &
+/bin/dropbear -F -E -s -p 22 -P /tmp/dropbear.pid -r /etc/dropbear/dropbear_ed25519_host_key &
+exec /bin/sh -i

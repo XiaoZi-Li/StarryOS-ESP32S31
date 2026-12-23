@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#102e31">
+<link rel="icon" href="data:,">
+<title>StarryOS · ESP32-S31 实板监测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f4f1;color:#122f32;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}main,header>div,footer{width:min(1100px,92vw);margin:auto}
+header{background:#102e31;color:white}header>div,.row,.links,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header>div{min-height:64px;padding:12px 0}strong{font-weight:700}header strong{font-size:20px;letter-spacing:-.6px}header small{margin-left:16px;color:#a1c6be;letter-spacing:1px}
+#state{font-size:13px;color:#cedfd9}#state:before{display:inline-block;content:"";margin:0 9px 1px 0;width:8px;height:8px;border-radius:50%;background:#ebac64}#state.ok:before{background:#6fe3ab;box-shadow:0 0 0 4px #65eabe20}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,4vw,35px);letter-spacing:-1px}h2{font-size:18px}p,.muted,small{font-size:13px;color:#50696a}main>.row{padding:30px 0 24px}button,a{font:inherit;color:#135e59}button{font-size:14px;border:1px solid #acbfba;padding:8px 15px;border-radius:7px;background:white;cursor:pointer}button:hover{background:#e6efec}button:disabled{opacity:.55}#refresh{background:#146d63;color:white;border-color:#146d63}nav{gap:8px}
+section,.card{border:1px solid #d8e1dc;border-radius:13px;background:#fff;padding:21px 23px;min-width:0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}.four{grid-template-columns:repeat(4,1fr)}.card{padding:18px 20px}.card span{font-size:13px;color:#4f6466}.card b{display:block;font-size:30px;letter-spacing:-1.3px;margin:2px 0;font-variant-numeric:tabular-nums}.accent{border-bottom:3px solid #198977}.warm{border-bottom:3px solid #df8545}
+.tag{font:12px/1.6 ui-monospace,monospace;color:#617b78}.num,dd{font-variant-numeric:tabular-nums}
+dl{display:grid;grid-template-columns:auto 1fr;gap:0;margin:12px 0 0}dt,dd{padding:9px 0;border-bottom:1px solid #eaf0ed}dt{font-size:14px;color:#526c6b}dd{text-align:right;font-weight:600;margin:0}
+.plot{position:relative;margin:19px 0 4px;height:130px;border-bottom:1px solid #cfddd9;background:repeating-linear-gradient(#e6eeeb 0 1px,transparent 1px 33.33%)}svg{width:100%;height:100%;overflow:visible;display:block}.line{fill:none;stroke:#198977;stroke-width:2.5;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}.orange{stroke:#da7730}.legend{display:flex;gap:16px;font-size:13px}.legend span:before{display:inline-block;content:"";width:14px;height:3px;margin:0 6px 4px 0;background:#198977}.legend .send:before{background:#da7730}.empty{position:absolute;inset:0;display:grid;place-items:center;color:#688281;font-size:13px}.empty[hidden]{display:none}.note{padding:16px 20px;background:#e4efeb;border:1px solid #ccdfd9;border-radius:10px;font-size:14px}.note.warn{background:#fff2dc;border-color:#efcca3;color:#804516}footer{font-size:13px;padding:22px 0 38px;color:#496465}.links{justify-content:flex-start;gap:20px}.tick{font-size:12px;color:#5a7574;margin:6px 0 12px}
+@media(max-width:800px){.four{grid-template-columns:1fr 1fr}.card b{font-size:25px}section{padding:18px}.grid{gap:11px}}
+@media(max-width:620px){.grid:not(.four){grid-template-columns:1fr}header small{display:none}.card{padding:12px}.card b{font-size:22px}main>.row{padding:21px 0 16px}nav{gap:6px}button{font-size:13px;padding:8px 11px}.card small{font-size:11px}#state{font-size:12px}}
+</style>
+<header><div><div><strong>✦ StarryOS</strong><small>ESP32-S31 / RV32 · Sv32</small></div><div id="state" role="status">等待板端应答</div></div></header>
+<main>
+<div class="row"><div><h1>实板运行监测</h1><p>双核 · 16 MiB PSRAM · GMAC / RGMII</p></div><nav><button id="pause">暂停采样</button><button id="export" disabled>导出 CSV</button><button id="refresh">立即采样</button></nav></div>
+<div class="grid four">
+<article class="card"><span>运行时间</span><b id="up">—</b><small>自上次启动起</small></article>
+<article class="card accent"><span>空闲物理内存</span><b id="free">—</b><small id="pages">按 4 KiB 页统计</small></article>
+<article class="card"><span>用户任务</span><b id="tasks">—</b><small>含本次采样进程</small></article>
+<article class="card warm"><span>本次间隔内换入 / 换出</span><b id="swap">—</b><small>单位为页</small></article>
+</div>
+<div class="grid">
+<section><div class="row"><h2>空闲内存</h2><span class="tag" id="memMax">KiB</span></div>
+<div class="plot"><svg viewBox="0 0 480 120" preserveAspectRatio="none" aria-label="空闲内存变化"><polyline class="line" id="memory"/></svg><div class="empty" id="mwait">等待两个样本</div></div>
+<div class="tick row"><span id="memRange">当前会话</span><span>0 KiB</span></div>
+<dl><dt>用户态缺页总数</dt><dd id="faults">—</dd><dt>压缩交换占用</dt><dd id="compressed">—</dd><dt>累计换入 / 换出</dt><dd id="swapTotal">—</dd><dt>页缓存</dt><dd id="cache">—</dd></dl></section>
+<section><div class="row"><h2>板端收发速率</h2><span class="tag" id="netMax">Mbps</span></div>
+<div class="plot"><svg viewBox="0 0 480 120" preserveAspectRatio="none" aria-label="以太网接收和发送速率"><polyline class="line" id="rx"/><polyline class="line orange" id="tx"/></svg><div class="empty" id="nwait">等待三个样本</div></div>
+<div class="tick row"><div class="legend"><span>接收</span><span class="send">发送</span></div><span>0 Mbps</span></div>
+<dl><dt>最近接收 / 发送</dt><dd id="rate">—</dd><dt>累计接收 / 发送帧</dt><dd id="frames">—</dd><dt>网卡中断总数</dt><dd id="irq">—</dd><dt>协议栈轮询总数</dt><dd id="polls">—</dd></dl></section>
+</div>
+<div class="note" id="note">采样每 30 秒进行一次。图表使用板端时间，数据仅保留在当前页面。</div>
+</main>
+<footer class="row"><div id="stamp">等待首个样本</div><div class="links"><a href="/cgi-bin/status">板端 JSON</a><span>tgoskits · CoreBoard-1</span></div></footer>
+<script>
+const $=id=>document.getElementById(id), put=(id,v)=>$(id).textContent=v;
+const fmt=n=>Number.isFinite(n)?Math.round(n).toLocaleString():"—";
+const delta=(a,b)=>(a-b)>>>0;
+const elapsed=n=>[Math.floor(n/3600),Math.floor(n/60)%60,Math.floor(n)%60].map(v=>String(v).padStart(2,"0")).join(":");
+const metrics=["uptime","free_pages","procs","page_ins","page_outs","swap_bytes","faults","irq","polls","rx_packets","tx_packets","rx_bytes","tx_bytes","ticks"];
+let historyData=[],busy=false,paused=false;
+function chart(id,rows,key,max){
+ if(rows.length<2){$(id).setAttribute("points","");return}
+ const t=rows[0].uptime,span=rows[rows.length-1].uptime-t;
+ $(id).setAttribute("points",rows.map(r=>[(r.uptime-t)*480/span,119-117*r[key]/max].join(",")).join(" "));
+}
+function show(d){
+ if(metrics.some(k=>!Number.isFinite(d[k])||d[k]<0))throw Error("计数不完整");
+ let old=historyData[historyData.length-1];
+ if(old&&d.uptime<=old.uptime){historyData=[];old=null}
+ d.kib=d.free_pages*4;
+ if(old){
+  const dt=d.uptime-old.uptime;
+  d.rx=8*delta(d.rx_bytes,old.rx_bytes)/dt/1e6;
+  d.tx=8*delta(d.tx_bytes,old.tx_bytes)/dt/1e6;
+  const si=delta(d.page_ins,old.page_ins),so=delta(d.page_outs,old.page_outs);
+  put("swap",fmt(si)+" / "+fmt(so));
+  put("rate",d.rx.toFixed(3)+" / "+d.tx.toFixed(3)+" Mbps");
+  put("note","过去 "+dt.toFixed(1)+" 秒，用户态缺页增加 "+fmt(delta(d.faults,old.faults))+" 次，换入 "+fmt(si)+" 页、换出 "+fmt(so)+" 页。采样本身也会产生请求和进程。");
+  $("note").classList.toggle("warn",so>0||si>0);
+ }else{
+  put("rate","—");put("swap","—");put("note","已取得本次启动的首个样本。再次采样后显示变化量。");$("note").classList.remove("warn");
+ }
+ historyData.push(d);if(historyData.length>120)historyData.shift();
+ const rows=historyData.slice(-24),rates=rows.filter(x=>Number.isFinite(x.rx));
+ const mm=Math.max(...rows.map(x=>x.kib),4),nm=Math.max(.001,...rates.flatMap(x=>[x.rx,x.tx]));
+ chart("memory",rows,"kib",mm);chart("rx",rates,"rx",nm);chart("tx",rates,"tx",nm);
+ $("mwait").hidden=rows.length>=2;$("nwait").hidden=rates.length>=2;
+ put("memRange","最近 "+rows.length+" 个样本");put("memMax",fmt(mm)+" KiB");put("netMax",nm.toFixed(3)+" Mbps");
+ put("up",elapsed(d.uptime));put("free",fmt(d.kib)+" KiB");put("pages",fmt(d.free_pages)+" 页，每页 4 KiB");put("tasks",fmt(d.procs));
+ put("faults",fmt(d.faults));put("compressed",fmt(d.swap_bytes/1024)+" KiB");
+ put("swapTotal",fmt(d.page_ins)+" / "+fmt(d.page_outs)+" 页");
+ const cache=/PageCache: (\d+)/.exec(d.mem||"");put("cache",cache?fmt(Number(cache[1])/1024)+" KiB":"—");
+ put("frames",fmt(d.rx_packets)+" / "+fmt(d.tx_packets));put("irq",fmt(d.irq));put("polls",fmt(d.polls));
+ put("stamp","最近成功采样 "+new Date().toLocaleTimeString()+" · "+historyData.length+" 条记录");
+ $("export").disabled=false;
+}
+async function poll(){
+ if(busy)return;busy=true;$("refresh").disabled=true;
+ put("state","正在读取板端");
+ const c=new AbortController(),timeout=setTimeout(()=>c.abort(),25000);
+ try{
+  const res=await fetch("/cgi-bin/status?ts="+Date.now(),{cache:"no-store",signal:c.signal});
+  if(!res.ok)throw Error(res.status);
+  show(await res.json());$("state").className="ok";put("state",paused?"已暂停":"在线 · 每 30 秒采样");
+ }catch(e){$("state").className="";put("state","采样失败 · 等待重试")}
+ finally{clearTimeout(timeout);$("refresh").disabled=false;busy=false}
+}
+$("export").onclick=()=>{
+ const csv=[metrics.join(","),...historyData.map(d=>metrics.map(k=>d[k]).join(","))].join("\r\n");
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download="s31-samples.csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),500);
+};
+$("pause").onclick=()=>{paused=!paused;put("pause",paused?"继续采样":"暂停采样");if(paused)put("state","已暂停");else poll()};
+$("refresh").onclick=poll;
+setInterval(()=>{if(!paused&&!document.hidden)poll()},30000);
+poll();
+</script>
+</html>

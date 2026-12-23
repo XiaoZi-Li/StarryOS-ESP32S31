@@ -1,6 +1,6 @@
 # ESP32-S31 · tgoskits 源码还原
 
-建议先复现 **117** 的双核测试，再应用 **120** 的网络补丁。117 通过实板 300 轮压测，119 在实板上完成千兆协商和双向 ICMP。120 包含 TCP 缓冲预算调整。请结合[实测记录](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits)判断哪些服务已验证。
+**推荐复现 128 双服务版。** 在全新的源码目录按顺序应用 00 至 05。还原到 120 后，转到[双服务版构建与实板验收](network.md)。06 只用于独立的 [QEMU 验证目录](qemu.md)，请勿将它应用到准备烧录的源码上。
 
 | 目标 | 在哪个仓库应用 | 文件 |
 |---|---|---|
@@ -8,6 +8,10 @@
 | 116 默认串口中断、进程退出、定时与用户栈 | 上一步的源码 | [01-shell-116.patch](01-shell-116.patch) |
 | 117 双核可执行页同步 | 116 源码 | [02-icache-117.patch](02-icache-117.patch) |
 | 120 DMA、GMAC、网络配置与板端计数 | 117 源码 | [03-gmac.patch](03-gmac.patch) |
+| 125 RV32 栈、直装服务根盘、内存回收和观测 | 120 源码 | [04-memory-125.patch](04-memory-125.patch) |
+| 128 文件描述符表和管道 | 125 源码 | [05-pipes.patch](05-pipes.patch) |
+| 可选单核 RV32 virt 验证 | 128 的另一个副本 | [06-qemu-virt-only.patch](06-qemu-virt-only.patch) |
+| 可选宿主检查清理 | 128 或 QEMU 源码 | [07-axbuild.patch](07-axbuild.patch) |
 | 配套的 11 MiB 加载窗口 | 本板级仓库，单独应用 | [loader-11m.patch](loader-11m.patch) |
 
 ## 还原 116
@@ -60,7 +64,15 @@ echo '120 source verified'
 
 [实板构建与验收](board-check.md)提供 RV32 内核、网络根盘、串口压测、HTTP、SSH 和双向 iperf3 的操作与判定方式。源码树校验通过仅说明文件还原一致。
 
-## 板级配套
+## 从 120 还原 128
+
+接下来的两份补丁需要和扩容后的 2172 KiB 根盘一起使用。请继续执行[双服务版完整步骤](network.md)。下文保留早期布局供复现 116 至 120。
+
+## 可选的宿主检查补丁
+
+07 仅删除构建预设中多余的默认值展开。生成固件所用的源码哈希不含这一步。若要运行 Clippy，请先完成上面所选路线的源码树核对，再执行 `git apply --index "$patches/07-axbuild.patch"`。没有更改运行时参数。
+
+## 早期板级配套
 
 在本板级仓库的独立干净副本中应用 `loader-11m.patch`。补丁以
 [`32e4df3`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/commit/32e4df340ca54afd92fd0ea2d989e72959383769)

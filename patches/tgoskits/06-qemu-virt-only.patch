@@ -1,0 +1,805 @@
+diff --git a/drivers/ax-driver/src/lib.rs b/drivers/ax-driver/src/lib.rs
+index 7e96cd9..1fee57f 100644
+--- a/drivers/ax-driver/src/lib.rs
++++ b/drivers/ax-driver/src/lib.rs
+@@ -60,8 +60,7 @@ pub mod mmio;
+     feature = "vsock"
+ ))]
+ mod registration;
+-#[cfg(all(target_arch = "riscv32", feature = "net"))]
+-pub mod s31_dma;
++
+ #[cfg(any(
+     feature = "aic8800-wifi",
+     feature = "cv181x-sdhci",
+diff --git a/drivers/ax-driver/src/net/mod.rs b/drivers/ax-driver/src/net/mod.rs
+index e70e9a7..de3e85b 100644
+--- a/drivers/ax-driver/src/net/mod.rs
++++ b/drivers/ax-driver/src/net/mod.rs
+@@ -1,6 +1,5 @@
+ mod binding;
+-#[cfg(target_arch = "riscv32")]
+-pub mod esp32s31;
++
+
+ #[cfg(feature = "aic8800-wifi")]
+ pub mod aic8800;
+diff --git a/drivers/ax-driver/src/serial/mod.rs b/drivers/ax-driver/src/serial/mod.rs
+index 6656837..d23340e 100644
+--- a/drivers/ax-driver/src/serial/mod.rs
++++ b/drivers/ax-driver/src/serial/mod.rs
+@@ -9,7 +9,7 @@ use rdif_serial::{
+ use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
+
+ #[cfg(target_arch = "riscv32")]
+-mod esp32s31;
++mod virt_uart;
+ mod ns16550;
+ mod pl011;
+ mod rockchip_fiq;
+diff --git a/drivers/ax-driver/src/serial/virt_uart.rs b/drivers/ax-driver/src/serial/virt_uart.rs
+new file mode 100644
+index 0000000..b810296
+--- /dev/null
++++ b/drivers/ax-driver/src/serial/virt_uart.rs
+@@ -0,0 +1,27 @@
++//! The virt test machine has one firmware-adopted, byte-wide 16550A.
++use irq_framework::{HwIrq, IrqDomainId, IrqId};
++use rdif_serial::SerialAddress;
++use rdrive::probe::OnProbeError;
++use some_serial::ns16550::Ns16550;
++
++use super::{BindingIrq, PlatformSerialDevice, erase_uart};
++model_register!(
++    name: "virt/uart0",
++    level: ProbeLevel::PostKernel,
++    priority: ProbePriority::DEFAULT,
++    probe_kinds: &[ProbeKind::Static{ on_probe: probe_uart }],
++);
++fn probe_uart(dev: rdrive::PlatformDevice) -> Result<(), OnProbeError> {
++    let base = 0x1000_0000;
++    let regs = crate::mmio::iomap(base, 0x1000)?;
++    let serial = erase_uart(Ns16550::new_mmio(regs, 3_686_400, 1));
++    let irq = BindingIrq::id(IrqId::new(IrqDomainId(u16::MAX), HwIrq(10)));
++    dev.register(PlatformSerialDevice::new(
++        serial,
++        "virt/uart0".into(),
++        Some(0),
++        SerialAddress::Mmio(base),
++        Some(irq),
++    ));
++    Ok(())
++}
+diff --git a/os/StarryOS/kernel/src/pseudofs/proc.rs b/os/StarryOS/kernel/src/pseudofs/proc.rs
+index 227b910..1669f27 100644
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -2197,38 +2197,6 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
+             Ok(format!("0.00 0.00 0.00 {running}/{total} 1\n"))
+         }),
+     );
+-    #[cfg(target_arch = "riscv32")]
+-    root.add(
+-        "s31json",
+-        SimpleFile::new_regular(fs.clone(), || {
+-            let [rx, rb, tx, tb, irq] = ax_driver::net::esp32s31::counters();
+-            let (polls,immediate) = ax_net::protocol_counters();
+-            let (_, compressed, page_ins, page_outs) = crate::mm::swap_usage();
+-            let [io,wait,net,futex,clock,other,faults,user_irqs,exc] = crate::task::s31_activity::snapshot();
+-            let up = monotonic_time();
+-            let allocator = ax_alloc::global_allocator();
+-            let usage = allocator.usages();
+-            Ok(format!(
+-                "{{\"uptime\":{}.{:02},\"free_pages\":{},\"procs\":{},\"ticks\":{},\"instret\":{},\
+-                 \"mem\":\"RustHeap: {}, VirtMem: {}, PageCache: {}, PageTable: \
+-                 {}\",\"rx_packets\":{rx},\"rx_bytes\":{rb},\"tx_packets\":{tx},\"tx_bytes\":{tb},\
+-                 \"irq\":{irq},\"swap_bytes\":{compressed},\"page_ins\":{page_ins},\"page_outs\":{page_outs},\
+-                 \"polls\":{polls},\"immediate\":{immediate},\
+-                 \"io\":{io},\"wait\":{wait},\"net\":{net},\"futex\":{futex},\"clock\":{clock},\
+-                 \"other\":{other},\"faults\":{faults},\"user_irqs\":{user_irqs},\"exc\":{exc}}}\n",
+-                up.as_secs(),
+-                up.subsec_millis() / 10,
+-                allocator.available_pages(),
+-                tasks().len(),
+-                ax_runtime::diagnostics::timer_irq_count(),
+-                riscv::register::instret::read64(),
+-                usage.get(ax_alloc::UsageKind::RustHeap),
+-                usage.get(ax_alloc::UsageKind::VirtMem),
+-                usage.get(ax_alloc::UsageKind::PageCache),
+-                usage.get(ax_alloc::UsageKind::PageTable),
+-            ))
+-        }),
+-    );
+     root.add(
+         "meminfo2",
+         SimpleFile::new_regular(fs.clone(), || {
+diff --git a/os/StarryOS/kernel/src/task/user.rs b/os/StarryOS/kernel/src/task/user.rs
+index e64504b..e5d3b94 100644
+--- a/os/StarryOS/kernel/src/task/user.rs
++++ b/os/StarryOS/kernel/src/task/user.rs
+@@ -45,9 +45,7 @@ pub(crate) mod s31_activity {
+         TRAPS[bin].fetch_add(1,Ordering::Relaxed);
+     }
+
+-    pub(crate) fn snapshot() -> [u32; 9] {
+-        core::array::from_fn(|i| TRAPS[i].load(Ordering::Relaxed))
+-    }
++
+ }
+
+ fn handle_user_page_fault(
+diff --git a/os/arceos/modules/axruntime/src/fs/block.rs b/os/arceos/modules/axruntime/src/fs/block.rs
+index 32f8dd3..6294c45 100644
+--- a/os/arceos/modules/axruntime/src/fs/block.rs
++++ b/os/arceos/modules/axruntime/src/fs/block.rs
+@@ -407,7 +407,7 @@ pub(super) fn init(bootargs: Option<&str>) {
+ /// The ext2 image starts at the base of someboot BOARD_INITRAMFS.
+ /// RV32 直接以物理内存块设备挂载 ext4，不经过 IRQ/DMA 驱动的 rdif-block 运行时。
+ #[cfg(target_arch = "riscv32")]
+-const ESP32S31_ROOTFS_BASE: usize = 0x508e_0000;
++const ESP32S31_ROOTFS_BASE: usize = 0x80ce_0000;
+ #[cfg(target_arch = "riscv32")]
+ const ESP32S31_ROOTFS_SIZE: usize = 0x21f_000;
+ #[cfg(target_arch = "riscv32")]
+@@ -506,13 +506,13 @@ fn mount_esp32s31_psram_rootfs() -> Option<axfs_ng_vfs::Filesystem> {
+     ) {
+         Ok(fs) => {
+             info!(
+-                "mounted esp32s31 psram rootfs: paddr={:#x} size={:#x}",
++                "mounted RV32 virt rootfs: paddr={:#x} size={:#x}",
+                 ESP32S31_ROOTFS_BASE, ESP32S31_ROOTFS_SIZE
+             );
+             Some(fs)
+         }
+         Err(error) => {
+-            warn!("failed to mount esp32s31 psram rootfs: {error:?}");
++            warn!("failed to mount RV32 virt rootfs: {error:?}");
+             None
+         }
+     }
+diff --git a/platforms/someboot/build.rs b/platforms/someboot/build.rs
+index 6757262..ab08478 100644
+--- a/platforms/someboot/build.rs
++++ b/platforms/someboot/build.rs
+@@ -169,8 +169,8 @@ impl Build {
+     }
+
+     fn prepare_riscv32(&mut self) {
+-        // ESP32-S31：板载加载器把镜像放到 PSRAM 0x5000_0000，内核恒等映射。
+-        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x5000_0000);
++        // The QEMU virt RV32 Linux image entry is 4 MiB above the DRAM base.
++        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8040_0000);
+         self.kernel_vaddr = self.kernel_paddr;
+
+         self.write_linker_script(LinkerArch::Riscv32);
+diff --git a/platforms/someboot/src/arch/riscv32/addrspace.rs b/platforms/someboot/src/arch/riscv32/addrspace.rs
+index b88ba1d..b84a89c 100644
+--- a/platforms/someboot/src/arch/riscv32/addrspace.rs
++++ b/platforms/someboot/src/arch/riscv32/addrspace.rs
+@@ -1,15 +1,8 @@
+-// ESP32-S31（RV32）：PSRAM 与 CPU 区域恒等映射，低 1 GiB 留给用户进程。
+-// 内核虚拟区从 PSRAM 起始处开始；物理设备经 0x6000_0000 起的窗口别名访问，
+-// 这样内核虚拟区只需覆盖 [0x5000_0000, 0x8000_0000) 共 768 MiB，
+-// 避免 Sv32 下为 3 GiB 内核窗口预分配过多二级页表。
++// Identity-mapped QEMU virt RAM. Keep a disjoint MMIO window.
+ pub const PAGE_OFFSET: usize = 0;
+ pub const PERCPU_BASE: usize = 0;
+-/// 内核虚拟区起点，与内核镜像/PSRAM 的物理基址一致。
+-pub const KERNEL_BASE: usize = 0x5000_0000;
+-/// 内核虚拟区上界（不含）：覆盖 PSRAM 与设备别名窗口。
+-pub const ADDRESS_SPACE_END: usize = 0x8000_0000;
+-/// 设备物理窗口：0x1000_0000..0x3000_0000。
+-pub const IO_PADDR_BASE: usize = 0x1000_0000;
++pub const KERNEL_BASE: usize = 0x8000_0000;
++pub const ADDRESS_SPACE_END: usize = 0xc000_0000;
++pub const IO_PADDR_BASE: usize = 0x0c00_0000;
+ pub const IO_PADDR_END: usize = 0x3000_0000;
+-/// 设备虚拟窗口起点：物理窗口整体搬到 0x6000_0000。
+-pub const IO_VADDR_BASE: usize = 0x6000_0000;
++pub const IO_VADDR_BASE: usize = 0xa000_0000;
+diff --git a/platforms/someboot/src/arch/riscv32/entry.rs b/platforms/someboot/src/arch/riscv32/entry.rs
+index 8654c12..0bfdee9 100644
+--- a/platforms/someboot/src/arch/riscv32/entry.rs
++++ b/platforms/someboot/src/arch/riscv32/entry.rs
+@@ -2,7 +2,7 @@ use core::{arch::naked_asm, mem::offset_of};
+
+ use crate::{entry::PrimaryCpuInitInfo, smp::PerCpuMeta};
+
+-const RISCV_LINUX_IMAGE_TEXT_OFFSET: u64 = 0x20_0000;
++const RISCV_LINUX_IMAGE_TEXT_OFFSET: u64 = 0x40_0000;
+ const RISCV_LINUX_IMAGE_FLAGS: usize = 0;
+ const RISCV_LINUX_IMAGE_VERSION: usize = 0x0000_0002;
+ const RISCV_LINUX_IMAGE_MAGIC: u64 = 0x0056_4353_4952;
+@@ -66,7 +66,7 @@ pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
+         ".option norelax",
+         "lla gp, __global_pointer$",
+         ".option pop",
+-        "mv t2, a1",
++        "mv t2, zero", // Use the fixed virt test memory contract, not firmware discovery.
+         "lla sp, __cpu0_stack_top",
+         "addi sp, sp, -{boot_info_stack_size}",
+         "li t0, {abi_magic}",
+diff --git a/platforms/someboot/src/arch/riscv32/mod.rs b/platforms/someboot/src/arch/riscv32/mod.rs
+index a07dd1e..a4c8528 100644
+--- a/platforms/someboot/src/arch/riscv32/mod.rs
++++ b/platforms/someboot/src/arch/riscv32/mod.rs
+@@ -27,41 +27,23 @@ use crate::{
+ #[cfg(any(uspace, hv))]
+ use crate::{mem::__kimage_va_to_pa, smp::cpu_area_virtual_region};
+
+-/// ESP32-S31 的机器定时器时基；加载器与 OpenSBI 都报告 320 MHz。
+-const DEFAULT_TIMEBASE_FREQ: usize = 320_000_000;
+-/// Sv32 下低 1 GiB 是用户空间，内核窗口从 0x4000_0000 起。
++// Same 14.5 MiB managed memory and user VA limit as the physical build.
++const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
+ const USER_SPACE_SIZE: usize = 1usize << 30;
+-
+-/// 内核可管理的 PSRAM。0x50E8_0000 起是固件堆，OpenSBI 装在 0x50F0_0000。
+-pub(crate) const BOARD_RAM: Range<usize> = 0x5000_0000..0x50E8_0000;
+-/// The loader copies a contiguous window. Reserve the 2172 KiB rootfs and its trailing page.
+-pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x508e_0000..0x50B0_0000;
+-/// 映射设备窗口的虚拟基址：`__io(paddr) = paddr - 0x1000_0000 + 0x6000_0000`。
+-const _: () = assert!(addrspace::IO_VADDR_BASE == 0x6000_0000);
+-
+-/// 无设备树时由 someboot 静态登记的本板设备窗口。
+-///
+-/// 与旧基线 `axconfig.toml` 的 `mmio-ranges` 一致；这些范围同时以
+-/// `__io` 别名映射进启动页表，somehal 的 CLIC/矩阵代码直接按别名访问。
++pub(crate) const BOARD_RAM: Range<usize> = 0x8040_0000..0x8128_0000;
++pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x80ce_0000..0x80f0_0000;
+ const BOARD_MMIO: &[Range<usize>] = &[
+-    0x10a0_0000..0x10a2_0000, // S-mode CLIC（每中断寄存器在 +0x1000）
+-    0x2035_0000..0x2035_4000, // EMAC MAC + MDIO
+-    0x2035_9000..0x2035_a000, // EMAC 时钟/复位
+-    0x2038_a000..0x2038_b000, // UART0
+-    0x2058_2000..0x2058_4000, // IO MUX + GPIO
+-    0x2058_5000..0x2058_6000, // 中断矩阵（两个 hart 各 0x800）
+-    0x2058_6000..0x2058_7000, // HP_SYS 核间门铃
+-    0x2058_7000..0x2058_8000, // HP_SYS CLKRST
+-    0x2058_8000..0x2058_9000, // CNNT pad 选择
+-    0x2070_1000..0x2070_2000, // LP_AONCLKRST
+-    0x2f04_0000..0x2f04_e000, // 内部 SRAM DMA 池
++    0x0c00_0000..0x0c00_1000, // PLIC priority
++    0x0c00_2000..0x0c00_3000, // enable words
++    0x0c20_1000..0x0c20_2000, // hart 0 S-mode context
++    0x1000_0000..0x1000_1000, // 16550 UART
+ ];
+
+ static TIMEBASE_FREQ: BootCell<usize> = BootCell::new(DEFAULT_TIMEBASE_FREQ);
+
+ /// 本板的全部 hart，启动 hart 在前。
+ pub(crate) fn static_cpu_ids(boot: usize) -> impl Iterator<Item = usize> {
+-    core::iter::once(boot).chain([0usize, 1].into_iter().filter(move |&id| id != boot))
++    core::iter::once(boot)
+ }
+
+ /// 静态设备窗口的物理范围。
+@@ -110,7 +92,7 @@ impl ArchTrait for Arch {
+     }
+
+     fn _io(paddr: usize) -> *mut u8 {
+-        // 设备别名窗口：物理 0x1000_0000..0x3000_0000 搬到 0x6000_0000 起。
++        // Map the PLIC and UART through the dedicated MMIO alias window.
+         if (addrspace::IO_PADDR_BASE..addrspace::IO_PADDR_END).contains(&paddr) {
+             (paddr - addrspace::IO_PADDR_BASE + addrspace::IO_VADDR_BASE) as *mut u8
+         } else {
+@@ -265,31 +247,16 @@ impl ArchTrait for Arch {
+     }
+ }
+
+-/// S 模式 CLIC 的本地定时器输入号；固件已配置属性与路由。
+-const TIMER_CLIC_INPUT: usize = 5;
+-
+-/// 开关当前 hart 的 CLIC 输入使能位（`clicintie`，每中断寄存器 +1 字节）。
+-///
+-/// 该板没有实现传统的 `sie`/`sip` CSR，访问会触发非法指令异常，因此
+-/// 定时器中断只能通过 CLIC 的每输入使能位控制。
+-fn clic_input_enable(input: usize, enabled: bool) {
+-    let addr = clic_input_ie_addr(input);
+-    // SAFETY: CLIC 的每 hart 窗口固定映射，写单字节使能位不影响其它输入。
+-    unsafe { core::ptr::write_volatile(addr as *mut u8, enabled as u8) }
+-}
+-
+-fn clic_input_enabled(input: usize) -> bool {
+-    let addr = clic_input_ie_addr(input);
+-    // SAFETY: 同上，只读本 hart 的 CLIC 使能位。
+-    unsafe { core::ptr::read_volatile(addr as *const u8) != 0 }
+-}
+-
+-fn clic_input_ie_addr(input: usize) -> usize {
+-    const CLIC_PADDR: usize = 0x10a0_0000;
+-    const CLIC_CTRL_OFFSET: usize = 0x1000;
+-    const CLIC_INT_STRIDE: usize = 4;
+-    const INT_IE: usize = 1;
+-    crate::mem::__io(CLIC_PADDR) as usize + CLIC_CTRL_OFFSET + input * CLIC_INT_STRIDE + INT_IE
++// The virtual board uses supervisor timer interrupts, not CLIC.
++fn set_stie(enable: bool) {
++    // SAFETY: Only changes the current hart's STIE bit.
++    unsafe {
++        if enable {
++            core::arch::asm!("csrs sie, {bit}", bit=in(reg) 1usize<<5);
++        } else {
++            core::arch::asm!("csrc sie, {bit}", bit=in(reg) 1usize<<5);
++        }
++    }
+ }
+
+ impl SystimerArch for Arch {
+@@ -315,13 +282,15 @@ impl SystimerArch for Arch {
+     }
+
+     fn systimer_irq_enable() {
+-        clic_input_enable(TIMER_CLIC_INPUT, true);
++        set_stie(true);
+     }
+     fn systimer_irq_disable() {
+-        clic_input_enable(TIMER_CLIC_INPUT, false);
++        set_stie(false);
+     }
+     fn systimer_irq_is_enabled() -> bool {
+-        clic_input_enabled(TIMER_CLIC_INPUT)
++        let bits: usize;
++        unsafe { core::arch::asm!("csrr {bits}, sie", bits=out(reg) bits) };
++        bits & (1 << 5) != 0
+     }
+
+     fn systimer_set_deadline(deadline_ticks: u64) {
+diff --git a/platforms/somehal/src/arch/riscv32/exec_cache.rs b/platforms/somehal/src/arch/riscv32/exec_cache.rs
+index b78c37b..a2c6d6b 100644
+--- a/platforms/somehal/src/arch/riscv32/exec_cache.rs
++++ b/platforms/somehal/src/arch/riscv32/exec_cache.rs
+@@ -1,76 +1,8 @@
+-//! Instruction visibility for user mappings on the dual-hart ESP32-S31.
+-//!
+-//! The SBI cache engine writes back the shared data cache but invalidates
+-//! only the calling hart's I-cache. Track pending work by physical PSRAM
+-//! page so that repeated publications coalesce without a lossy queue.
+-
+-use core::sync::atomic::{AtomicBool, Ordering};
+-
+-use ax_sync::RawSpinLock;
+-
+-const RAM_BASE: usize = 0x5000_0000;
+-const RAM_SIZE: usize = 16 * 1024 * 1024;
+-const PAGE: usize = 4096;
+-const BITS: usize = usize::BITS as usize;
+-const WORDS: usize = RAM_SIZE / PAGE / BITS;
+-const HARTS: usize = 2;
+-
+-static PENDING: RawSpinLock<[[usize; WORDS]; HARTS]> = RawSpinLock::new([[0; WORDS]; HARTS]);
+-static DIRTY: [AtomicBool; HARTS] = [const { AtomicBool::new(false) }; HARTS];
+-
+-fn sync_page(page: usize) {
+-    let error: isize;
+-    // SAFETY: the caller holds PENDING with IRQs off, serializing the
+-    // firmware engine. This operation only cleans data and invalidates
+-    // instructions for an aligned PSRAM page. It never discards dirty data.
++//! Only one hart runs the virt guest.
++pub fn publish(_paddr: usize, _size: usize) {
++    // SAFETY: Locally serialize instruction fetch after executable writes.
+     unsafe {
+-        core::arch::asm!(
+-            "ecall",
+-            in("a7") 0x0900_0612usize,
+-            in("a6") 4usize,
+-            inlateout("a0") RAM_BASE + page * PAGE => error,
+-            inlateout("a1") PAGE => _,
+-            options(nostack),
+-        );
+-    }
+-    assert_eq!(error, 0, "ESP32-S31 SBI instruction cache sync failed");
+-}
+-
+-/// Publish a fully populated, page-aligned range before granting execute access.
+-pub fn publish(paddr: usize, size: usize) {
+-    assert!(paddr >= RAM_BASE && paddr < RAM_BASE + RAM_SIZE);
+-    assert!(size <= RAM_BASE + RAM_SIZE - paddr);
+-    assert_eq!((paddr | size) & (PAGE - 1), 0);
+-    let start = (paddr - RAM_BASE) / PAGE;
+-    for page in start..start + size / PAGE {
+-        let mut pending = PENDING.lock_irqsave();
+-        let cpu = crate::cpu::current_cpu_idx().expect("publishing CPU must be bound");
+-        sync_page(page);
+-        let peer = cpu ^ 1;
+-        pending[peer][page / BITS] |= 1 << (page % BITS);
+-        DIRTY[peer].store(true, Ordering::Release);
+-    }
+-}
+-
+-/// Consume remote publications after the last scheduling point before user entry.
+-pub fn drain() {
+-    debug_assert!(!ax_cpu::interrupt::irqs_enabled());
+-    let cpu = crate::cpu::current_cpu_idx().expect("returning CPU must be bound");
+-    if !DIRTY[cpu].load(Ordering::Acquire) {
+-        return;
+-    }
+-    // Snapshot the bitmap under the publisher lock. New publications set
+-    // DIRTY again. Release the engine between pages so the peer can progress.
+-    let pages = {
+-        let mut pending = PENDING.lock_irqsave();
+-        DIRTY[cpu].store(false, Ordering::Relaxed);
+-        core::mem::replace(&mut pending[cpu], [0; WORDS])
+-    };
+-    for (index, mut word) in pages.into_iter().enumerate() {
+-        while word != 0 {
+-            let _engine = PENDING.lock_irqsave();
+-            sync_page(index * BITS + word.trailing_zeros() as usize);
+-            word &= word - 1;
+-        }
++        core::arch::asm!("fence.i", options(nostack));
+     }
+ }
++pub fn drain() {}
+diff --git a/platforms/somehal/src/arch/riscv32/irq.rs b/platforms/somehal/src/arch/riscv32/irq.rs
+index 280615c..c84ba65 100644
+--- a/platforms/somehal/src/arch/riscv32/irq.rs
++++ b/platforms/somehal/src/arch/riscv32/irq.rs
+@@ -1,178 +1,111 @@
+-//! ESP32-S31 陷阱源分发：本地定时器、门铃 IPI 与外部 CLIC 输入。
+-//!
+-//! 该板运行在 S 模式 CLIC 下，`scause` 的 [30:12] 位携带 CLIC 电平，
+-//! 正常原因号只占低 12 位，与 PLIC 机器上的原因号不同。
+-
+-use super::{clic, timer};
++//! Local interrupts for the single-hart QEMU virt smoke test.
+ use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource};
++pub(super) const SOFTWARE_IRQ: usize = 1;
+
+-/// `scause` 的中断标志位。
+-const INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
+-/// CLIC 模式下原因号的有效位。
+-const CLIC_CAUSE_MASK: usize = 0xfff;
+-
+-/// S 模式定时器：CLIC 本地输入 5。
+-pub(super) const TIMER_CLIC_ID: usize = 5;
+-/// 核间中断：CLIC 本地输入 16（输入 1 在该芯片上不参与仲裁）。
+-pub(super) const IPI_CLIC_ID: usize = 16;
+-/// UART0：矩阵源 9 → CLIC 输入 32。
+-pub(super) const UART_CLIC_ID: usize = 32;
+-const UART_MATRIX_SOURCE: usize = 9;
+-/// GMAC SBD：矩阵源 98 → CLIC 输入 36，高电平有效。
+-pub(super) const EMAC_CLIC_ID: usize = 36;
+-const EMAC_MATRIX_SOURCE: usize = 98;
++const SOURCE: u32 = 10;
++const ENABLE: usize = 0x0c00_2080;
++const CLAIM: usize = 0x0c20_1004;
+
+-/// 一次中断事务。该板的外部输入是水平触发，源撤销即自动清挂起，
+-/// 因此没有 PLIC 那样的 claim/complete 需要延后完成。
+-pub struct ActiveIrq {
+-    id: IrqId,
++fn write_reg(pa: usize, word: u32) {
++    // SAFETY: These PLIC register pages are reserved at boot for this hart.
++    unsafe {
++        core::ptr::write_volatile(someboot::mem::__io(pa).cast::<u32>(), word);
++    }
+ }
+
++pub struct ActiveIrq(IrqId);
++impl Drop for ActiveIrq {
++    fn drop(&mut self) {
++        if self.0.hwirq.0 == SOURCE {
++            write_reg(CLAIM, SOURCE);
++        }
++    }
++}
+ impl ActiveIrq {
+-    pub(super) const fn id(&self) -> IrqId {
+-        self.id
++    pub(super) fn id(&self) -> IrqId {
++        self.0
+     }
+ }
+-
+ pub(super) fn systick_irq() -> IrqId {
+-    IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(TIMER_CLIC_ID as u32))
+-}
+-
+-pub(super) fn ipi_irq() -> IrqId {
+-    IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(IPI_CLIC_ID as u32))
++    IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(5))
+ }
+-
+-fn is_external(cause: usize) -> bool {
+-    (clic::EXT_IRQ_BASE..clic::NR_IRQS).contains(&cause)
+-}
+-
+ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
+-    if raw & INTERRUPT_BIT == 0 {
+-        return None;
+-    }
+-    let cause = raw & CLIC_CAUSE_MASK;
+-    let id = match cause {
+-        TIMER_CLIC_ID | timer::REMOTE_TICK | timer::REPROGRAM => {
+-            if !timer::claim(cause) {
+-                return None;
++    match raw {
++        0x8000_0005 => Some(ActiveIrq(systick_irq())),
++        0x8000_0001 => Some(ActiveIrq(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(1)))),
++        0x8000_0009 => {
++            // SAFETY: The claim register belongs to the sole supervisor context.
++            let source =
++                unsafe { core::ptr::read_volatile(someboot::mem::__io(CLAIM).cast::<u32>()) };
++            if source == SOURCE {
++                Some(ActiveIrq(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(source))))
++            } else {
++                if source != 0 {
++                    write_reg(CLAIM, source);
++                }
++                None
+             }
+-            systick_irq()
+         }
+-        IPI_CLIC_ID => ipi_irq(),
+-        cause if is_external(cause) => IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(cause as u32)),
+-        cause => {
+-            warn!("unsupported CLIC interrupt input {cause}");
+-            // 屏蔽未知输入，避免持续打断控制台。
+-            clic::set_enabled(cause, false);
+-            return None;
+-        }
+-    };
+-    Some(ActiveIrq { id })
++        _ => None,
++    }
+ }
+-
+-/// 清除本 hart 的门铃，使 CLIC 输入 16 撤销。
+ pub(super) fn acknowledge_ipi() {
+-    let Some(cpu) = crate::cpu::current_cpu_idx() else {
+-        warn!("cannot acknowledge IPI before the CPU identity is available");
+-        return;
+-    };
+-    let Some(hart) = someboot::smp::cpu_idx_to_id(cpu) else {
+-        warn!("cannot resolve the physical hart id of CPU {cpu}");
+-        return;
+-    };
+-    clic::set_doorbell(hart, false);
++    // SAFETY: Clear this hart's supervisor software interrupt.
++    unsafe {
++        core::arch::asm!("csrci sip, 2");
++    }
+ }
+-
+-/// 通过 HP_SYS 门铃向目标 CPU 发送核间中断。
+ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
+-    let hart = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(IrqError::InvalidCpu)?;
+-    // 门铃只是 doorbell：先发布共享内存，再写 MMIO，避免 RVWMO 下目标
+-    // hart 先观察到 MMIO 而看不到工作项。
+-    clic::set_doorbell(hart, true);
+-    Ok(())
+-}
+-
+-fn matrix_source(clic_id: usize) -> Option<usize> {
+-    match clic_id {
+-        UART_CLIC_ID => Some(UART_MATRIX_SOURCE),
+-        EMAC_CLIC_ID => Some(EMAC_MATRIX_SOURCE),
+-        _ => None,
++    if cpu_id != 0 {
++        return Err(IrqError::InvalidCpu);
+     }
++    // SAFETY: The sole hart owns the local supervisor software interrupt.
++    unsafe {
++        core::arch::asm!("csrsi sip, 2");
++    }
++    Ok(())
+ }
+-
+-fn current_hart() -> Result<usize, IrqError> {
+-    let cpu = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
+-    someboot::smp::cpu_idx_to_id(cpu).ok_or(IrqError::InvalidCpu)
+-}
+-
+-pub(super) fn set_enable(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
++pub(super) fn set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
+     if irq.domain != CPU_LOCAL_IRQ_DOMAIN {
+         return Err(IrqError::InvalidIrq);
+     }
+-    let cause = irq.hwirq.0 as usize;
+-    match cause {
+-        // 定时器与 IPI 由平台自己维护。
+-        TIMER_CLIC_ID | IPI_CLIC_ID => Ok(()),
+-        UART_CLIC_ID => {
+-            // 共享的 UART 中断在任一 CPU 上都能唤醒 TTY 读者，但矩阵路由
+-            // 只存在于启动 hart 的块里，因此在非 CPU0 上不重复配置。
+-            let cpu = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
+-            if cpu != 0 {
+-                return Ok(());
+-            }
+-            if enabled {
+-                let hart = current_hart()?;
+-                clic::route(UART_MATRIX_SOURCE, UART_CLIC_ID, hart);
+-            }
+-            clic::set_enabled(cause, enabled);
++    match irq.hwirq.0 {
++        5 => Ok(()),
++        SOURCE => {
++            write_reg(ENABLE, if enable { 1 << SOURCE } else { 0 });
+             Ok(())
+         }
+-        cause if is_external(cause) => {
+-            if enabled && let Some(source) = matrix_source(cause) {
+-                let hart = current_hart()?;
+-                clic::route(source, cause, hart);
++        1 => {
++            unsafe {
++                if enable {
++                    core::arch::asm!("csrsi sie, 2");
++                } else {
++                    core::arch::asm!("csrci sie, 2");
++                }
+             }
+-            clic::set_enabled(cause, enabled);
+             Ok(())
+         }
+         _ => Err(IrqError::InvalidIrq),
+     }
+ }
+-
+ pub(super) fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
+     match source {
+-        IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
+-            let cause = hwirq.0 as usize;
+-            if cause != 0 && cause < clic::NR_IRQS {
+-                Ok(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
+-            } else {
+-                Err(IrqError::InvalidIrq)
+-            }
++        IrqSource::ControllerLine { domain, hwirq }
++            if domain == CPU_LOCAL_IRQ_DOMAIN && matches!(hwirq.0, 1 | 5 | SOURCE) =>
++        {
++            Ok(IrqId::new(domain, hwirq))
+         }
+-        IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
+-        IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => Err(IrqError::Unsupported),
++        _ => Err(IrqError::Unsupported),
+     }
+ }
+-
+-/// 在当前 hart 上初始化本地 CLIC。全局中断此时仍关闭。
+-pub(super) fn init_cpu(cpu_idx: usize) {
+-    let Some(hart) = someboot::smp::cpu_idx_to_id(cpu_idx) else {
+-        warn!("cannot resolve the physical hart id of CPU {cpu_idx}; skip CLIC setup");
+-        return;
+-    };
+-    clic::init_local(hart);
+-    timer::init(cpu_idx, hart);
+-    if cpu_idx == 0 {
+-        // 启动 hart 负责 UART0：矩阵源只在它的块里建立路由。
+-        // 先关掉固件可能打开的 UART RX 中断使能，避免内核 IRQ 动作尚未
+-        // 注册时 FIFO 里的残余字节触发未处理中断风暴；等 serial runtime
+-        // 注册并启用 IRQ 动作后，再由驱动重新打开 RX 中断。
+-        let uart = someboot::mem::__io(0x2038_a000) as *mut u32;
+-        unsafe {
+-            core::ptr::write_volatile(uart.add(0x0c / 4), 0);
+-            core::ptr::write_volatile(uart.add(0x10 / 4), 0x101);
+-        }
+-        clic::route(UART_MATRIX_SOURCE, UART_CLIC_ID, hart);
+-        clic::set_enabled(UART_CLIC_ID, true);
++pub(super) fn init_cpu(cpu: usize) {
++    assert_eq!(cpu, 0);
++    acknowledge_ipi();
++    write_reg(ENABLE, 0);
++    write_reg(0x0c00_0000 + 4 * SOURCE as usize, 1);
++    write_reg(CLAIM - 4, 0);
++    // SAFETY: This hart owns the standard external interrupt enable.
++    unsafe {
++        core::arch::asm!("csrs sie, {bit}",bit=in(reg)1usize<<9);
+     }
+ }
+diff --git a/platforms/somehal/src/arch/riscv32/mod.rs b/platforms/somehal/src/arch/riscv32/mod.rs
+index 2bd7844..fa4232e 100644
+--- a/platforms/somehal/src/arch/riscv32/mod.rs
++++ b/platforms/somehal/src/arch/riscv32/mod.rs
+@@ -1,17 +1,15 @@
+-//! ESP32-S31（RV32）平台后端：S 模式 CLIC + HP_SYS 门铃 IPI + SBI 定时器。
+-//!
+-//! 该板没有设备树，也没有 PLIC/AIA：外部中断走「中断矩阵 → CLIC 输入」，
+-//! 本地定时器由 SBI TIME 扩展武装，核间中断用 HP_SYS 门铃寄存器。
++//! Single-hart virt acceptance board. Only SBI and the local timer are needed.
+
+ use crate::{
+     common::PlatOp,
+     irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
+ };
+
+-mod clic;
+ pub mod exec_cache;
+ mod irq;
+-pub mod timer;
++pub mod timer {
++    pub use crate::boot_timer::*;
++}
+
+ pub struct Plat;
+
+@@ -23,7 +21,7 @@ impl PlatOp for Plat {
+     }
+
+     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
+-        // 中断矩阵只在启动 hart（CPU0）上配置路由；其余固定亲和性仍不支持。
++        // Only the boot hart is present on the virt acceptance board.
+         match affinity {
+             crate::irq::IrqAffinity::Any => Ok(()),
+             crate::irq::IrqAffinity::Fixed { cpu_id: 0 }
+@@ -75,7 +73,7 @@ impl PlatOp for Plat {
+     }
+
+     fn ipi_irq() -> IrqId {
+-        IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(irq::IPI_CLIC_ID as u32))
++        IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(irq::SOFTWARE_IRQ as u32))
+     }
+
+     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
+diff --git a/platforms/somehal/src/cache.rs b/platforms/somehal/src/cache.rs
+index 67e6bd7..b2e1dfb 100644
+--- a/platforms/somehal/src/cache.rs
++++ b/platforms/somehal/src/cache.rs
+@@ -4,46 +4,7 @@ pub use someboot::DCacheOp;
+
+ /// Maintains a data-cache range using the active platform implementation.
+ pub fn dcache_range(op: DCacheOp, addr: *const u8, size: usize) {
+-    #[cfg(not(target_arch = "riscv32"))]
+     someboot::mem::dcache_range(op, addr, size);
+-    // S31 device DMA requires complete lines. Boot-time hart metadata
+-    // publication is CPU-to-CPU and uses someboot's own barrier instead.
+-    #[cfg(target_arch = "riscv32")]
+-    {
+-        if size == 0 {
+-            return;
+-        }
+-        let pa = someboot::mem::virt_to_phys(addr);
+-        let end = pa.checked_add(size).expect("DMA range wraps");
+-        ax_cpu::barrier::data_fence();
+-        if pa >= 0x2f04_0000 && end <= 0x2f04_e000 {
+-            // The SRAM pool is uncached.
+-            return;
+-        }
+-        assert!(
+-            pa >= 0x5000_0000 && end <= 0x50e8_0000,
+-            "DMA outside S31 PSRAM"
+-        );
+-        // The caller must transfer complete, exclusively owned cache lines.
+-        assert_eq!((pa | size) & 63, 0, "partial S31 DMA cache line");
+-        let fid: usize = match op {
+-            DCacheOp::Invalidate => 1,
+-            DCacheOp::Clean => 2,
+-            DCacheOp::CleanInvalidate => 3,
+-        };
+-        let error: isize;
+-        // SAFETY: OpenSBI serializes the cache engine. Both bounds are
+-        // validated above and the device never receives a virtual address.
+-        unsafe {
+-            core::arch::asm!(
+-                "ecall", in("a7") 0x0900_0612usize, in("a6") fid,
+-                inlateout("a0") pa => error, inlateout("a1") size => _,
+-                options(nostack),
+-            );
+-        }
+-        assert_eq!(error, 0, "S31 DMA cache maintenance failed");
+-        ax_cpu::barrier::data_fence();
+-    }
+ }
+
+ /// Prepares cached pages before creating an uncached DMA alias.
+diff --git a/scripts/axbuild/src/starry/config/presets/esp32s31.rs b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+index efa2011..63a7647 100644
+--- a/scripts/axbuild/src/starry/config/presets/esp32s31.rs
++++ b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+@@ -3,13 +3,13 @@ use ax_config::{CommonDefaults, CommonPreset, LogLevel, boards};
+ use super::StarryPreset;
+
+ pub(super) static ESP32S31: StarryPreset = StarryPreset {
+-    name: "esp32s31",
++    name: "rv32-virt-check",
+     common: CommonPreset::new(
+         &boards::ESP32S31,
+         CommonDefaults {
+             log: LogLevel::Info,
+-            // ESP32-S31 只有两个 hart：加载器启动 hart 1，OpenSBI 接管 hart 0。
+-            max_cpu_num: Some(2),
++            // The virt acceptance runner deliberately starts only hart zero.
++            max_cpu_num: Some(1),
+             runtime: ax_config::RuntimeOptions {
+                 // Worker stacks share the limited S31 heap with TCP and page cache.
+                 // User trap stacks have a separate 64 KiB budget in starry-kernel.

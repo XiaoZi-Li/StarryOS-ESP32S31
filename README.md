@@ -3,13 +3,14 @@
 把 [StarryOS](https://github.com/Starry-OS/StarryOS) 移植到 **ESP32-S31-Function-CoreBoard-1**
 （RV32IMAC、Sv32、16 MB PSRAM、CLIC）的**完整可复现路线**。
 
-## 2026-12-23 · tgoskits 移植进度
+## 2026-12-23 · tgoskits 双服务版
 
-新基线的 [源码补丁与还原步骤](patches/tgoskits/README.md) 已单独存档。
-**116** 在实板上通过默认 UART 中断、BusyBox shell 和子进程回收复测，双核压测仍偶发 `SIGILL`。
-**117** 通过 24 次交替压测、4 次复位和 300 轮双核测试，计算加速 1.57 倍。
-[120 构建与验收方法](patches/tgoskits/board-check.md)覆盖 DMA、千兆 GMAC、网页、SSH 和双向测速。
-详见[故障定位与复测数据](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits)。
+**128 已在 CoreBoard-1 上完成 HTTP 状态页、公钥 SSH 登录和远程命令执行。** 30 项基础用例通过，双核 300 轮运行期间同时向板子发送 40 个 ping，全部收到应答。
+
+1. [还原 RV32 源码](patches/tgoskits/README.md)。按固定提交和 Git 树哈希检查每步结果。
+2. [构建根盘并上板](patches/tgoskits/network.md)。自备密钥，不公开带主机私钥的固件。
+3. [QEMU 用户态复测](patches/tgoskits/qemu.md)。另用一份目录测试动态 BusyBox 和系统调用。
+4. [实板数据与已知限制](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits/128)。区分协商速率、TCP 吞吐和应用响应时间。
 
 下文的阶段三网络成绩和阶段二预编译镜像均属于原 StarryOS 基线。两条路线使用不同的引导布局，请分别使用各自的补丁和工具。
 

@@ -1,0 +1,12 @@
+diff --git a/scripts/axbuild/src/starry/config/presets/esp32s31.rs b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+index efa2011..334c32c 100644
+--- a/scripts/axbuild/src/starry/config/presets/esp32s31.rs
++++ b/scripts/axbuild/src/starry/config/presets/esp32s31.rs
+@@ -16,7 +16,6 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
+                 task_stack_size: Some(0x8000),
+                 ..CommonDefaults::DEFAULT.runtime
+             },
+-            ..CommonDefaults::DEFAULT
+         },
+     ),
+     fit_its: None,
