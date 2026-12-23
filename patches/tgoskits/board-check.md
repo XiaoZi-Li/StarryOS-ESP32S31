@@ -54,12 +54,12 @@ ps
 
 仅适用于已应用 GMAC 补丁的版本。上电前用 RJ45 直连电脑，电脑设 `192.168.1.50/24`。启动日志要先出现 YT8531 协商结果和 `eth0`。未接线时本版跳过注册，接线后请复位。
 
-串口执行 `/bin/start-services`，等提示符返回后执行 `ps`，核对 httpd 和 Dropbear。若要单独测吞吐，在新一次启动的串口执行 `iperf3 -4 -s`，避免其它服务抢占内存。下面的命令在电脑上运行。使用自己创建根盘时的密钥目录。
+本轮验证通过的方式是在串口单独执行 `httpd -f -p 80 -h /www &`，再从电脑访问首页和状态接口。若使用旧的 19 字节文本首页根盘，CGI 会返回 404，需按上文生成包含网页和 CGI 的根盘。120 已验证 HTTP，尚未验证 SSH。双服务试验请在另一次启动执行 `/bin/start-services`，观察能否返回提示符，再执行 `ps` 检查两个进程。本轮双服务脚本曾停住超过 30 秒。若要单独测吞吐，在新一次启动的串口执行 `iperf3 -4 -s`，避免其它服务抢占内存。下面的命令在电脑上运行。使用自己创建根盘时的密钥目录。
 
 ```bash
 ip=192.168.1.51
 curl -fsS --noproxy '*' -m 12 -o /dev/null -w '%{http_code}\n' "http://$ip/"
-curl -fsS --noproxy '*' -m 12 "http://$ip/cgi-bin/status" | python3 -m json.tool
+curl -fsS --noproxy '*' -m 25 "http://$ip/cgi-bin/status" | python3 -m json.tool
 dropbearkey -y -f "$keys/dropbear_ed25519_host_key" | awk -v host="$ip" '$1=="ssh-ed25519" {print host, $1, $2}' > "$keys/s31_known_hosts"
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys/s31_known_hosts" -o IdentitiesOnly=yes -i "$keys/ssh_test" root@"$ip" 'echo SSH_OK; uname -a; ps'
 ```
@@ -69,7 +69,9 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$key
 ```bash
 for i in 1 2 3; do
     timeout 30 iperf3 -4 -c "$ip" -P 1 -l 8192 -t 10 -J > "rx-$i.json"
+    sleep 4
     timeout 30 iperf3 -4 -c "$ip" -P 1 -l 8192 -t 10 -J -R > "tx-$i.json"
+    sleep 4
 done
 python3 "$board/tools/check_s31.py" --rx rx-{1,2,3}.json --tx tx-{1,2,3}.json
 ```
