@@ -1,12 +1,13 @@
 # ESP32-S31 · tgoskits 源码还原
 
-2026-12-22 的开发存档。**复现实板 shell 请停在 116**。117 用于继续排查双核程序入口处的非法指令，尚未在板上验证。两个版本均未验收新基线的网络功能。
+建议先复现 **117** 的双核测试，再应用 **120** 的网络补丁。117 通过实板 300 轮压测，119 在实板上完成千兆协商和双向 ICMP。120 包含 TCP 缓冲预算调整。请结合[实测记录](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits)判断哪些服务已验证。
 
 | 目标 | 在哪个仓库应用 | 文件 |
 |---|---|---|
 | 12 月 18 日的 RV32 基础移植 | tgoskits 上游固定版本 | [00-rv32-base.patch.gz](00-rv32-base.patch.gz) |
 | 116 默认串口中断、进程退出、定时与用户栈 | 上一步的源码 | [01-shell-116.patch](01-shell-116.patch) |
-| 117 可选的指令缓存同步实验 | 116 源码 | [02-icache-117.patch](02-icache-117.patch) |
+| 117 双核可执行页同步 | 116 源码 | [02-icache-117.patch](02-icache-117.patch) |
+| 120 DMA、GMAC、网络配置与板端计数 | 117 源码 | [03-gmac.patch](03-gmac.patch) |
 | 配套的 11 MiB 加载窗口 | 本板级仓库，单独应用 | [loader-11m.patch](loader-11m.patch) |
 
 ## 还原 116
@@ -33,7 +34,7 @@ echo '116 source verified'
 补丁应用后，改动都在 Git 暂存区，HEAD 仍指向[上游提交](https://github.com/rcore-os/tgoskits/commit/e6d8b09a1760546b62490251bef758a941602e5c)。
 `git write-tree` 检查整个暂存区的内容和文件模式。归档时已按顺序应用补丁，并逐版核对源码树。
 
-## 可选的 117 实验
+## 还原 117 并验证双核
 
 仅在上一段成功后、同一终端的 `s31-kernel` 目录中执行。保留 116 时跳过本段。
 
@@ -43,9 +44,21 @@ test "$(git write-tree)" = ed9c2c62f2539910895285784a756531a00af67a
 echo '117 source verified'
 ```
 
-两版原始构建均使用 `rust-toolchain.toml` 固定的 `nightly-2026-11-13`、RV32 交叉工具链和
+116 和 117 的原始构建均使用 `rust-toolchain.toml` 固定的 `nightly-2026-11-13`、RV32 交叉工具链和
 `cargo starry build --preset esp32s31`。预设启用双核，内核输出为
 `target/riscv32imac-unknown-none-elf/release/starryos.bin`。源码树校验不需要编译。
+
+## 从 117 还原 120
+
+在上面的同一终端继续。03 是相对 117 的完整增量，包含网络驱动、DMA、板端状态和 RV32 TCP 内存调整。118、119 的中间调试版本无需应用。
+
+```bash
+git apply --index "$patches/03-gmac.patch"
+test "$(git write-tree)" = baf437def6b51165920d2bce19ae3cd5f34aca1a
+echo '120 source verified'
+```
+
+[实板构建与验收](board-check.md)提供 RV32 内核、网络根盘、串口压测、HTTP、SSH 和双向 iperf3 的操作与判定方式。源码树校验通过仅说明文件还原一致。
 
 ## 板级配套
 
