@@ -108,4 +108,4 @@ git apply patches/tgoskits/loader-11m.patch
 | RV32 低内存 TCP 连接保护 | [09-stage4-memory.patch](09-stage4-memory.patch) |
 | 阶段四设计文档 | [10-stage4-docs.patch](10-stage4-docs.patch) |
 
-132 在同板 Linux 对照下完成五轮录音、回放和 76,000 样本数字回环，回环差异为 0。未接扬声器时不宣称人工听感通过。
+132 在同板 Linux 对照下完成五轮录音、回放和 76,000 样本数字回环，回环差异为 0。J9 扬声器已在后续复测接入，提示音两次均返回 `VOICE tone PASS rc=0`，并由用户确认听到第二次提示音。完整网页入口和最新边界见 [`stage4/README.md`](../../stage4/README.md)。
