@@ -39,8 +39,31 @@
 
 用户已将扬声器接入 J9。当前 132 固件未重新刷写，串口执行 `stage4/board.py tone` 完成一次提示音播放，板端输出 `VOICE tone PASS rc=0`，ES8311 ID 为 `8311`，TX DMA 发送 80 个周期并正常排空。程序结果证明数字播放链路完成，响度、失真和插头接触仍以现场听感为准。原始记录保存在 `logs/stage4/speaker-tone.log`。
 
+2026-12-24 语音复测时，原本地 TTS 归一化峰值 12000 导致听感偏小。已将 `stage4/gateway.py` 的本地 PCM 归一化峰值调整为 24000，约增加 6 dB 并保留削波余量。合成演示和真人 `ask` 均再次返回 `VOICE ... PASS rc=0`，真人录音含 32000 个样本、峰值 284，回答播放 107200 字节且 TX 排空。该调整只作用于本地网关生成的 PCM，没有刷写 132 固件或改变 ES8311 寄存器。
+
 ## 下一轮上游交付边界
 
 阶段四上游工作应拆成可复现的最小切片。第一步保留设计、引脚、寄存器、构建命令、板端测试和同板 Linux 对照。第二步再按维护者确认的基础移植归属提交平台与驱动代码。语音助手应用和本机模型网关单独保留为演示材料，不把账号、原始串口日志或整片镜像提交到源码仓库。
 
 当前 `#3546` 仍是 Draft。它包含完整 RV32 基线，范围过大，不能作为最终的音频小 PR。阶段四下一次交接应从 `#3547` 的方案确认开始，再生成只包含已确认基础的分支。
+
+## 最小 PR 候选（2026-12-24）
+
+根据 `#3547` 和 `#3546` 的评审台账，已在交接区整理一个不依赖完整 RV32 工作树的最小候选补丁：
+
+- [PR 候选目录](../stage4/pr-minimal/README.md)
+- [可应用补丁](../stage4/pr-minimal/tgoskits-esp32s31-es8311.patch)
+- 基线为上游 `dev` 的 `c105516e`，只新增 `drivers/audio/esp32s31-es8311` 并把它加入工作区成员
+- 代码只定义 ES8311 `0x8311` 探测、初始化/读回事务和固定 16 kHz、单声道、S16_LE 的五周期 SRAM 几何
+- 不包含 RV32/ESP32-S31 基础移植、平台 MMIO/I2C/GDMA 绑定、私有 `/dev/s31pcm`、`/proc/s31json`、RV32 网络特判或语音助手网关
+
+本地复现结果：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File stage4/pr-minimal/verify.ps1
+git -C tgoskits-esp32s31 apply --check --whitespace=error stage4/pr-minimal/tgoskits-esp32s31-es8311.patch
+```
+
+两个命令均已通过。验证使用本机已有 stable 工具链和离线缓存，未下载新的完整上游副本。该候选尚未推送或创建新的 GitHub PR，等待维护者确认基础移植归属后再将平台绑定和语音助手分别提交。原 `tgoskits-esp32s31` 未提交改动、132 固件和板端状态均未修改。
+
+已在原仓库对象库中生成独立分支 `feat/esp32s31-es8311-minimal`，提交为 `a2fc85c2`，其父提交为 `c105516e`。该分支已成功推送到个人 fork `XiaoZi-Li/tgoskits`，远端 SHA 已核对一致。最初创建的 fork 内 PR #1 因 fork 的 `dev` 过旧而关闭，随后已按上游 `rcore-os/tgoskits:dev` 创建最小 PR [#3554](https://github.com/rcore-os/tgoskits/pull/3554)。PR 只有 1 个提交和 4 个文件，未包含基础移植或语音助手代码。

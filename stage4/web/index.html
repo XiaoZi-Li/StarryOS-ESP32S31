@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32-S31 语音助手</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+    body { max-width: 720px; margin: 48px auto; padding: 0 20px; color: #12363a; background: #f3f7f5; }
+    main { background: white; border-radius: 18px; padding: 28px; box-shadow: 0 8px 28px #12363a18; }
+    h1 { margin-top: 0; }
+    #state { padding: 18px; border-radius: 12px; background: #e4f1ee; font-size: 1.1rem; }
+    #state.busy { background: #fff0c7; }
+    #state.ok { background: #dff5df; }
+    #state.error { background: #ffe1e1; }
+    kbd { border: 1px solid #9bb4b2; border-bottom-width: 3px; border-radius: 6px; padding: 2px 9px; background: white; }
+    pre { white-space: pre-wrap; max-height: 260px; overflow: auto; background: #102e31; color: #efffff; padding: 14px; border-radius: 10px; }
+    .note { color: #587174; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ESP32-S31 语音助手</h1>
+    <p id="state">按住 <kbd>空格</kbd> 触发板端录音</p>
+    <p class="note">板子使用自己的麦克风和扬声器。电脑只运行本地语音识别、本地模型和中文合成，不使用云端服务。</p>
+    <p id="hint">首次打开会预热本地模型。之后按下空格，等待板端倒计时，再对着板子说一句短问题。</p>
+    <pre id="log" hidden></pre>
+  </main>
+  <script>
+    const state = document.querySelector('#state');
+    const hint = document.querySelector('#hint');
+    const log = document.querySelector('#log');
+    let busy = false;
+    function setState(text, cls='') { state.textContent = text; state.className = cls; }
+    window.addEventListener('keydown', async (event) => {
+      if (event.code !== 'Space' || event.repeat || busy) return;
+      event.preventDefault();
+      busy = true;
+      log.hidden = true;
+      setState('正在唤醒板端录音，请听倒计时后说话……', 'busy');
+      hint.textContent = '请对着板载麦克风说一句短问题。回答会从 J9 扬声器播放。';
+      try {
+        const response = await fetch('/api/ask', { method: 'POST' });
+        const data = await response.json();
+        log.textContent = data.output || data.error || '';
+        log.hidden = !log.textContent;
+        if (!response.ok || !data.ok) throw new Error(data.error || '问答失败');
+        setState('回答已播放完成', 'ok');
+        hint.textContent = '再次按空格可以开始下一轮。';
+      } catch (error) {
+        setState(`未完成：${error.message}`, 'error');
+        hint.textContent = '检查 COM6、网线和本机模型后重试。';
+      } finally {
+        busy = false;
+      }
+    });
+  </script>
+</body>
+</html>

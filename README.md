@@ -14,6 +14,10 @@
 
 下文的阶段三网络成绩和阶段二预编译镜像均属于原 StarryOS 基线。两条路线使用不同的引导布局，请分别使用各自的补丁和工具。
 
+## 阶段四完整交付 · 132
+
+完整的阶段四设计、132 实板统计、扬声器复测、板端语音助手工具和空格键网页入口集中在 [`stage4/README.md`](stage4/README.md)。交接总表见 [`docs/HANDOFF-Stage4-132.md`](docs/HANDOFF-Stage4-132.md)。上游可审查代码保持在 [PR #3554](https://github.com/rcore-os/tgoskits/pull/3554)，该 PR 只包含最小 ES8311 核心，基础移植和语音助手演示仍按交接文档拆分。
+
 ## 阶段三 · 双核网络版
 
 **板子已经刷好时**，下载或克隆后双击 [docs/stage3-retest.html](docs/stage3-retest.html)。
