@@ -18,6 +18,8 @@
 
 网页服务启动时预热一次 Ollama、SenseVoice 和串口会话，后续空格不会重新启动模型或复位板子。页面按下空格后会等待板端启动倒计时，再对着板载麦克风说一句短问题。每轮问答最多运行 130 秒，同一时间只允许一轮。
 
+网页的“配置电脑、板端和模型”面板可以修改串口、ASR 模型目录、Python 环境、TTS 峰值、VAD 和模型提供方。默认使用本机 Ollama，也支持 OpenAI 兼容接口。API key 只保存在 `%LOCALAPPDATA%\S31Voice\config.json`，示例配置见 `config.example.json`，不会提交到仓库。修改配置后重启 `Web.cmd`。
+
 | 编号 | 串口程序 | 如何验证 |
 |---|---|---|
 | 1 | s31voice tone | 听两种音调。初始音量较低 |

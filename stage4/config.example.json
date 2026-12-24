@@ -1,0 +1,14 @@
+{
+  "board_port": "COM6",
+  "board_ip": "192.168.1.51",
+  "pc_ip": "192.168.1.50",
+  "speech_python": "E:\\anaconda3\\envs\\HuiLun_Robot\\python.exe",
+  "asr_path": "E:\\Work_Record\\huilun_gpt\\.local\\asr",
+  "llm_provider": "ollama",
+  "llm_base_url": "http://127.0.0.1:11434",
+  "llm_model": "qwen3.5:latest",
+  "llm_api_key": "",
+  "tts_peak": 24000,
+  "vad_enabled": true,
+  "vad_rms_threshold": 18
+}

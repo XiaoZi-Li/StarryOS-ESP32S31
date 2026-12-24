@@ -12,25 +12,22 @@ import time
 import urllib.request
 
 import serial
+import config
 
 BASE = Path(__file__).resolve().parent
 PAGE = BASE / "web" / "index.html"
 HOST = "127.0.0.1"
 PORT = 15932
-BOARD_PORT = os.getenv("S31_PORT", "COM6")
-SPEECH_PY = Path(os.getenv("S31_PYTHON", r"E:\anaconda3\envs\HuiLun_Robot\python.exe"))
-ASR = Path(os.getenv("S31_ASR", r"E:\Work_Record\huilun_gpt\.local\asr"))
-MODEL = "qwen3.5:latest"
 OLLAMA_EXE = Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
 OLLAMA_PORT = 15312
 ASK_TIMEOUT = 130
 
 
-def model_installed(port):
+def model_installed(port, model):
     try:
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with client.open(f"http://127.0.0.1:{port}/api/tags", timeout=2) as response:
-            return MODEL in [model["name"] for model in json.load(response)["models"]]
+            return model in [item["name"] for item in json.load(response)["models"]]
     except (OSError, ValueError, KeyError):
         return False
 
@@ -43,10 +40,13 @@ class Runtime:
         self.ollama = None
         self.model_port = None
         self.ready = False
+        self.cfg = config.load()
 
     def start(self):
-        self.model_port = 11434 if model_installed(11434) else OLLAMA_PORT
-        if not model_installed(self.model_port):
+        provider = self.cfg.get("llm_provider", "ollama")
+        model = self.cfg.get("llm_model", "qwen3.5:latest")
+        self.model_port = 11434
+        if provider == "ollama" and not model_installed(self.model_port, model):
             if not OLLAMA_EXE.is_file():
                 raise FileNotFoundError(OLLAMA_EXE)
             env = dict(
@@ -65,18 +65,29 @@ class Runtime:
             )
             self.model_port = OLLAMA_PORT
             deadline = time.monotonic() + 130
-            while not model_installed(self.model_port):
+            while not model_installed(self.model_port, model):
                 if self.ollama.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("本机 Ollama 未就绪")
                 time.sleep(1)
 
         command = [
-            str(SPEECH_PY), "-B", "-X", "utf8", "-u", str(BASE / "gateway.py"),
-            "--asr", str(ASR), "--port", str(self.model_port), "--timeout", "180",
-            "--warmup", "--mic", "--rounds", "10000",
+            str(self.cfg.get("speech_python", r"E:\anaconda3\envs\HuiLun_Robot\python.exe")),
+            "-B", "-X", "utf8", "-u", str(BASE / "gateway.py"),
+            "--asr", str(self.cfg.get("asr_path", r"E:\Work_Record\huilun_gpt\.local\asr")),
+            "--port", str(self.model_port), "--timeout", "180", "--warmup", "--mic",
+            "--rounds", "10000", "--provider", provider, "--model", model,
+            "--base-url", str(self.cfg.get("llm_base_url", "")),
+            "--tts-peak", str(self.cfg.get("tts_peak", 24000)),
+            "--vad-rms-threshold", str(self.cfg.get("vad_rms_threshold", 18)),
+            "--vad" if self.cfg.get("vad_enabled", True) else "--no-vad",
         ]
+        gateway_env = dict(
+            os.environ,
+            S31_LLM_API_KEY=str(self.cfg.get("llm_api_key", "")),
+        )
         self.gateway = subprocess.Popen(
-            command, cwd=BASE.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            command, cwd=BASE.parent, env=gateway_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
         )
         deadline = time.monotonic() + 240
@@ -103,7 +114,7 @@ class Runtime:
     def connect_board(self):
         port = serial.Serial(port=None, baudrate=115200, timeout=0.15)
         port.dtr = port.rts = False
-        port.port = BOARD_PORT
+        port.port = str(self.cfg.get("board_port", "COM6"))
         port.open()
         port.dtr = True
         time.sleep(0.25)
@@ -117,7 +128,7 @@ class Runtime:
             port.close()
             raise TimeoutError("板端 shell 未在 25 秒内就绪")
         self.serial = port
-        print("BOARD ready", BOARD_PORT, flush=True)
+        print("BOARD ready", port.port, flush=True)
 
     def ask(self):
         with self.lock:
@@ -173,14 +184,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif self.path == "/health":
             body = json.dumps(
-                {"ok": RUNTIME.ready, "board": RUNTIME.serial is not None},
+                {"ok": RUNTIME.ready, "board": RUNTIME.serial is not None,
+                 "config": config.public(RUNTIME.cfg)},
                 ensure_ascii=False,
             ).encode("utf-8")
             self.send_bytes(200 if RUNTIME.ready else 503, "application/json", body)
+        elif self.path == "/api/config":
+            self.send_bytes(200, "application/json", json.dumps(
+                config.public(RUNTIME.cfg), ensure_ascii=False
+            ).encode("utf-8"))
         else:
             self.send_bytes(404, "text/plain; charset=utf-8", b"not found")
 
     def do_POST(self):
+        if self.path == "/api/config":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                patch = json.loads(self.rfile.read(length) or b"{}")
+                RUNTIME.cfg = config.save(patch)
+                body = json.dumps({"ok": True, "restart_required": True,
+                                   "config": config.public(RUNTIME.cfg)},
+                                  ensure_ascii=False).encode("utf-8")
+                self.send_bytes(200, "application/json", body)
+            except Exception as error:
+                self.send_bytes(400, "application/json", json.dumps(
+                    {"ok": False, "error": str(error)}, ensure_ascii=False
+                ).encode("utf-8"))
+            return
         if self.path != "/api/ask":
             self.send_bytes(404, "text/plain; charset=utf-8", b"not found")
             return

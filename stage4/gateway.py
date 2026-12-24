@@ -22,7 +22,7 @@ LOCAL = "192.168.1.50"
 QUESTION = "中国的首都是哪里？"
 
 
-def speak(text):
+def speak(text, peak_target):
     action = Path(__file__).with_name("speak.ps1")
     buf = subprocess.run(["pwsh.exe", "-NoProfile", "-NonInteractive", "-File", str(action)],
                          input=base64.b64encode(text.encode()) + b"\n", stdout=subprocess.PIPE,
@@ -35,7 +35,7 @@ def speak(text):
         raise ValueError("Silent speech")
     # Leave headroom and a 100 ms silent interval at both ends.
     # Keep safe headroom while making the board speaker intelligible.
-    x = (x * (24000 / peak)).astype("<i2")
+    x = (x * (peak_target / peak)).astype("<i2")
     return bytes(3200) + x.tobytes() + bytes(3200)
 
 
@@ -64,16 +64,34 @@ def recognizer(folder):
 
 
 def reply(question, opts):
-    # Never forward the PCM or contact a remote model endpoint.
+    # Only text is sent to an explicitly configured OpenAI-compatible endpoint.
     body = {"model": opts.model, "stream": False, "think": False, "keep_alive": "4m",
             "options": {"num_ctx": 1024, "num_predict": 42, "temperature": 0},
             "messages": [{"role": "system", "content": "你是中文语音助手。只用一句最多十六个汉字的中文直接回答，无格式，不复述问题。"},
                          {"role": "user", "content": question}]}
-    url = f"http://127.0.0.1:{opts.port}/api/chat"
+    if opts.provider == "openai-compatible":
+        url = opts.base_url.rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if opts.api_key:
+            headers["Authorization"] = f"Bearer {opts.api_key}"
+        body = {
+            "model": opts.model,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": 42,
+            "messages": body["messages"],
+        }
+    else:
+        url = f"http://127.0.0.1:{opts.port}/api/chat"
+        headers = {"Content-Type": "application/json"}
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     with client.open(req, timeout=opts.timeout) as response:
-        answer = json.load(response)["message"]["content"].strip()
+        payload = json.load(response)
+        if opts.provider == "openai-compatible":
+            answer = payload["choices"][0]["message"]["content"].strip()
+        else:
+            answer = payload["message"]["content"].strip()
     if not answer:
         raise ValueError("No model output")
     return answer
@@ -81,7 +99,23 @@ def reply(question, opts):
 
 def process(decode, raw, opts, demo=False):
     t = time.monotonic()
-    q = decode(speak(QUESTION) if demo else raw)
+    pcm = speak(QUESTION, opts.tts_peak) if demo else raw
+    if opts.vad and not demo:
+        samples = np.frombuffer(pcm, "<i2").astype("f")
+        frame = 400
+        active = []
+        for offset in range(0, len(samples), frame):
+            chunk = samples[offset:offset + frame]
+            if len(chunk) and float(np.sqrt(np.mean(chunk * chunk))) >= opts.vad_rms_threshold:
+                active.append(offset // frame)
+        if active:
+            first = max(0, active[0] - 2) * frame
+            last = min(len(samples), (active[-1] + 3) * frame)
+            pcm = samples[first:last].astype("<i2").tobytes()
+            print("VAD frames", len(active), "trimmed", len(pcm), "bytes", flush=True)
+        else:
+            print("VAD no voice activity", flush=True)
+    q = decode(pcm)
     if not q or (demo and not ("首都" in q and "中国" in q)):
         raise ValueError("No clear question" if not demo else f"Unexpected demo transcript {q!r}")
     if demo:
@@ -91,7 +125,7 @@ def process(decode, raw, opts, demo=False):
         print("DEMO LLM", opts.model, a, flush=True)
         if "北京" not in a:
             raise ValueError("Unexpected demo answer")
-    pcm = speak(a)
+    pcm = speak(a, opts.tts_peak)
     if len(pcm) > MAX_OUTPUT:
         raise ValueError("Answer exceeds 6 s, no partial playback")
     pcm += bytes(-len(pcm) % BLOCK)
@@ -116,7 +150,10 @@ def serve(decode, opts):
         server.settimeout(opts.idle)
         print("READY", LOCAL, 15931, flush=True)
         for i in range(opts.rounds):
-            conn, (ip, _) = server.accept()
+            try:
+                conn, (ip, _) = server.accept()
+            except socket.timeout:
+                continue
             with conn:
                 if ip != BOARD:
                     raise PermissionError("Only the directly cabled board may use this test")
@@ -140,6 +177,12 @@ def main():
     parser.add_argument("--asr", default=os.environ.get("S31_ASR", "asr"))
     parser.add_argument("--port", type=int, default=11434, help="local Ollama HTTP port")
     parser.add_argument("--model", default="qwen3.5:latest")
+    parser.add_argument("--provider", default=os.environ.get("S31_LLM_PROVIDER", "ollama"))
+    parser.add_argument("--base-url", default=os.environ.get("S31_LLM_BASE_URL", ""))
+    parser.add_argument("--api-key", default=os.environ.get("S31_LLM_API_KEY", ""))
+    parser.add_argument("--tts-peak", type=int, default=int(os.environ.get("S31_TTS_PEAK", "24000")))
+    parser.add_argument("--vad-rms-threshold", type=float, default=float(os.environ.get("S31_VAD_RMS_THRESHOLD", "18")))
+    parser.add_argument("--vad", action=argparse.BooleanOptionalAction, default=os.environ.get("S31_VAD", "1") != "0")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--idle", type=int, default=180)
