@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32-S31 语音助手</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+    body { max-width: 720px; margin: 48px auto; padding: 0 20px; color: #12363a; background: #f3f7f5; }
+    main { background: white; border-radius: 18px; padding: 28px; box-shadow: 0 8px 28px #12363a18; }
+    h1 { margin-top: 0; }
+    #state { padding: 18px; border-radius: 12px; background: #e4f1ee; font-size: 1.1rem; }
+    #state.busy { background: #fff0c7; }
+    #state.ok { background: #dff5df; }
+    #state.error { background: #ffe1e1; }
+    kbd { border: 1px solid #9bb4b2; border-bottom-width: 3px; border-radius: 6px; padding: 2px 9px; background: white; }
+    pre { white-space: pre-wrap; max-height: 260px; overflow: auto; background: #102e31; color: #efffff; padding: 14px; border-radius: 10px; }
+    .note { color: #587174; }
+    details { margin-top: 22px; border-top: 1px solid #d5e4e0; padding-top: 16px; }
+    label { display: block; margin: 10px 0; }
+    input, select { width: 100%; padding: 8px; border: 1px solid #b7ccca; border-radius: 6px; font: inherit; }
+    button { padding: 9px 14px; border: 0; border-radius: 7px; background: #176b6c; color: white; cursor: pointer; }
+    #configStatus { color: #587174; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ESP32-S31 语音助手</h1>
+    <p id="state">按住 <kbd>空格</kbd> 触发板端录音</p>
+    <p class="note">板子使用自己的麦克风和扬声器。电脑只运行本地语音识别、本地模型和中文合成，不使用云端服务。</p>
+    <p id="hint">首次打开会预热本地模型。之后按下空格，等待板端倒计时，再对着板子说一句短问题。</p>
+    <pre id="log" hidden></pre>
+    <details>
+      <summary>配置电脑、板端和模型</summary>
+      <p class="note">配置保存在本机 LocalAppData，不会写入仓库。API key 只在保存时传给本地服务，页面不会回显它。</p>
+      <label>板端串口<input id="board_port" placeholder="COM6"></label>
+      <label>ASR 模型目录<input id="asr_path" placeholder="SenseVoice int8 目录"></label>
+      <label>语音 Python<input id="speech_python" placeholder="HuiLun_Robot Python"></label>
+      <label>模型提供方<select id="llm_provider"><option value="ollama">本机 Ollama</option><option value="openai-compatible">OpenAI 兼容接口</option></select></label>
+      <label>模型地址<input id="llm_base_url" placeholder="http://127.0.0.1:11434"></label>
+      <label>模型名称<input id="llm_model" placeholder="qwen3.5:latest"></label>
+      <label>API key（留空保持现有值）<input id="llm_api_key" type="password" autocomplete="off"></label>
+      <label>TTS 峰值<input id="tts_peak" type="number" min="1000" max="32000" step="500"></label>
+      <label><input id="vad_enabled" type="checkbox"> 启用能量 VAD</label>
+      <label>VAD RMS 阈值<input id="vad_rms_threshold" type="number" min="1" max="1000" step="1"></label>
+      <button id="saveConfig">保存配置</button>
+      <span id="configStatus"></span>
+    </details>
+  </main>
+  <script>
+    const state = document.querySelector('#state');
+    const hint = document.querySelector('#hint');
+    const log = document.querySelector('#log');
+    const configStatus = document.querySelector('#configStatus');
+    let busy = false;
+    function setState(text, cls='') { state.textContent = text; state.className = cls; }
+    window.addEventListener('keydown', async (event) => {
+      if (event.code !== 'Space' || event.repeat || busy) return;
+      event.preventDefault();
+      busy = true;
+      log.hidden = true;
+      setState('正在唤醒板端录音，请听倒计时后说话……', 'busy');
+      hint.textContent = '请对着板载麦克风说一句短问题。回答会从 J9 扬声器播放。';
+      try {
+        const response = await fetch('/api/ask', { method: 'POST' });
+        const data = await response.json();
+        log.textContent = data.output || data.error || '';
+        log.hidden = !log.textContent;
+        if (!response.ok || !data.ok) throw new Error(data.error || '问答失败');
+        setState('回答已播放完成', 'ok');
+        hint.textContent = '再次按空格可以开始下一轮。';
+      } catch (error) {
+        setState(`未完成：${error.message}`, 'error');
+        hint.textContent = '检查 COM6、网线和本机模型后重试。';
+      } finally {
+        busy = false;
+      }
+    });
+
+    const fields = ['board_port', 'asr_path', 'speech_python', 'llm_provider', 'llm_base_url', 'llm_model', 'tts_peak', 'vad_rms_threshold'];
+    fetch('/api/config').then(r => r.json()).then(config => {
+      for (const field of fields) {
+        if (config[field] !== undefined) document.querySelector('#' + field).value = config[field];
+      }
+      document.querySelector('#vad_enabled').checked = config.vad_enabled !== false;
+      configStatus.textContent = config.llm_api_key_set ? '本机已保存 API key' : '未配置 API key';
+    }).catch(error => { configStatus.textContent = '读取配置失败：' + error.message; });
+
+    document.querySelector('#saveConfig').addEventListener('click', async () => {
+      const payload = {};
+      for (const field of fields) payload[field] = document.querySelector('#' + field).value;
+      payload.tts_peak = Number(payload.tts_peak);
+      payload.vad_rms_threshold = Number(payload.vad_rms_threshold);
+      payload.vad_enabled = document.querySelector('#vad_enabled').checked;
+      const key = document.querySelector('#llm_api_key').value;
+      if (key) payload.llm_api_key = key;
+      try {
+        const response = await fetch('/api/config', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || '保存失败');
+        configStatus.textContent = '已保存。重启 Web.cmd 后生效。';
+        document.querySelector('#llm_api_key').value = '';
+      } catch (error) {
+        configStatus.textContent = '保存失败：' + error.message;
+      }
+    });
+  </script>
+</body>
+</html>

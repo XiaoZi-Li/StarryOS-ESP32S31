@@ -97,3 +97,15 @@ git apply patches/tgoskits/loader-11m.patch
 
 原实验的 payload CRC32 为 116 `0x7664AA27`、117 `0x3E38E8A6`。根盘内容或构建环境变化会改变校验值。
 详见[移植记录、串口回归和 SIGILL 复现](https://github.com/XiaoZi-Li/StarryOS-ESP32S31-port/tree/main/tgoskits)。
+
+## 阶段四音频与本地语音助手（132）
+
+在 128 源码树上按顺序应用 08、09、10。08 接入 ESP32-S31 Function-CoreBoard-1 的 ES8311/I2S/GDMA 录放音和 `/dev/s31pcm`。09 限制 RV32 TCP 缓冲并让被动连接分配失败可恢复。10 加入阶段四设计说明。板端证据见 [`docs/HANDOFF-Stage4-132.md`](../../docs/HANDOFF-Stage4-132.md)。
+
+| 目标 | 文件 |
+|---|---|
+| ES8311 音频、StarryOS 设备和板级 MMIO | [08-stage4-audio.patch](08-stage4-audio.patch) |
+| RV32 低内存 TCP 连接保护 | [09-stage4-memory.patch](09-stage4-memory.patch) |
+| 阶段四设计文档 | [10-stage4-docs.patch](10-stage4-docs.patch) |
+
+132 在同板 Linux 对照下完成五轮录音、回放和 76,000 样本数字回环，回环差异为 0。J9 扬声器已在后续复测接入，提示音两次均返回 `VOICE tone PASS rc=0`，并由用户确认听到第二次提示音。完整网页入口和最新边界见 [`stage4/README.md`](../../stage4/README.md)。
