@@ -166,3 +166,7 @@ docs/
 - 本仓库不包含原厂 Linux 固件，也不分发 BusyBox 二进制（GPLv2）；
   请用 `tools/extract_userland.sh` 从你下载的原厂镜像中提取；
 - 本仓库的补丁与脚本为个人移植产出，见 [NOTICE.md](NOTICE.md)。
+
+
+基线边界说明见 [docs/BASELINE-BOUNDARIES.md](docs/BASELINE-BOUNDARIES.md)。当前阶段四内容请切换到 stage4-complete-132 分支。
+
