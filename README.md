@@ -175,3 +175,6 @@ docs/
 ## 2026-12-27 USB Host / UVC 试验
 
 USB Host 时钟、UTMI PHY、CLIC IRQ 和 RV32 UVC feature 已在独立试验镜像上完成构建与实板启动验证。根端口日志达到 High-Speed。摄像头描述符和视频帧仍待把摄像头直接插到板载 USB Type-A 后复测。完整快照、回退点和限制见 [USB/UVC 试验交接](docs/USB-HOST-UVC-TRIAL-20261227.md)。
+
+
+基线边界说明见 [docs/BASELINE-BOUNDARIES.md](docs/BASELINE-BOUNDARIES.md)。历史 StarryOS / 原厂路线与当前 tgoskits 128/132 路线使用不同布局和刷写工具。
