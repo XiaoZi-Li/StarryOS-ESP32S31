@@ -1,5 +1,12 @@
 # StarryOS on ESP32-S31（可复现版）
 
+## 最新、最完整进展
+
+请优先查看 [`stage4-complete-132`](https://github.com/XiaoZi-Li/StarryOS-ESP32S31/tree/stage4-complete-132) 分支。该分支包含阶段四 StarryOS 132、音频实板证据、USB Host/UVC 试验、完整回退说明和最新基线边界。`main` 主要保留历史 StarryOS、原厂 Linux 和早期 tgoskits 网络记录。
+
+基线选择请先阅读 [`docs/BASELINE-BOUNDARIES.md`](docs/BASELINE-BOUNDARIES.md)，不要从 `main` 的旧 `prebuilt` 或旧刷写脚本直接复现当前 132/USB/UVC 镜像。
+
+
 把 [StarryOS](https://github.com/Starry-OS/StarryOS) 移植到 **ESP32-S31-Function-CoreBoard-1**
 （RV32IMAC、Sv32、16 MB PSRAM、CLIC）的**完整可复现路线**。
 
